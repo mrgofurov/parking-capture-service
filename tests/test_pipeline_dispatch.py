@@ -46,6 +46,8 @@ class _OCR:
     def recognize(self, img, camera_id=None):
         return [SimpleNamespace(text=self.text, confidence=0.95, bounding_box=None)]
 
+    recognize_plate = recognize
+
 
 class _Tracker:
     def update(self, detections):

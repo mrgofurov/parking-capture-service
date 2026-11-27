@@ -24,7 +24,7 @@ from app.vision.detector import VehicleDetection, VehicleDetector
 from app.vision.normalizer import normalize_plate
 from app.vision.ocr import OCREngine, assemble_plate_candidates, get_ocr_engine
 from app.vision.plate_detector import LicensePlateDetector
-from app.vision.preprocessing import preprocess_plate
+from app.vision.preprocessing import plate_ocr_crop
 from app.vision.quality import compute_plate_quality
 from app.vision.tracker import VehicleTracker
 
@@ -292,9 +292,11 @@ class VisionPipeline:
             if plate_dets:
                 best_plate = max(plate_dets, key=lambda p: p.confidence)
 
-                # Preprocess & OCR
-                preprocessed = preprocess_plate(best_plate.crop, target_height=64)
-                ocr_results = self.ocr_engine.recognize(preprocessed, camera_id=self.camera_id)
+                # OCR on the plate with a small margin: the detector's box is
+                # tight and cuts into the region code's frame.
+                ocr_results = self.ocr_engine.recognize_plate(
+                    plate_ocr_crop(frame, best_plate.bbox), camera_id=self.camera_id
+                )
 
                 if ocr_results:
                     # Whole-plate candidates from the fragments (region code,

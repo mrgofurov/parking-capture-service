@@ -19,7 +19,11 @@ ultralytics>=8.1.0
 # ultralytics does not try to pip-install it at runtime.
 onnxruntime>=1.17.0
 onnx>=1.16.0
-paddleocr>=2.7.0
+# Plate OCR (OCR_ENGINE=paddle, default): PaddleOCR text recognizer
+paddlepaddle>=3.0.0
+paddleocr>=3.0.0
+# OCR_ENGINE=easyocr fallback
+easyocr>=1.7.0
 
 # Optional Redis Cache
 redis>=5.0.0

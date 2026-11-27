@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     vehicle_confidence: float = Field(default=0.40, alias="VEHICLE_CONFIDENCE")
     plate_confidence: float = Field(default=0.35, alias="PLATE_CONFIDENCE")
     ocr_min_confidence: float = Field(default=0.60, alias="OCR_MIN_CONFIDENCE")
+    # Plate OCR: "paddle" = PaddleOCR text recognizer on the whole plate (best
+    # on real Uzbek plates), "easyocr" = the older EasyOCR reader.
+    ocr_engine: str = Field(default="paddle", alias="OCR_ENGINE")
+    ocr_rec_model: str = Field(default="PP-OCRv6_medium_rec", alias="OCR_REC_MODEL")
+    ocr_cpu_threads: int = Field(default=1, alias="OCR_CPU_THREADS")
 
     # Plate Quality & Cropping
     min_plate_width: int = Field(default=80, alias="MIN_PLATE_WIDTH")

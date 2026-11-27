@@ -1,7 +1,10 @@
+import os
 import re
 import time
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
+
+import cv2
 import numpy as np
 
 from app.utils.logging import logger
@@ -75,10 +78,22 @@ class OCREngine:
 
     _instance: Optional["OCREngine"] = None
 
-    def __init__(self, use_gpu: Optional[bool] = None, lang: str = "en"):
+    def __init__(
+        self,
+        use_gpu: Optional[bool] = None,
+        lang: str = "en",
+        engine: Optional[str] = None,
+        rec_model: Optional[str] = None,
+        cpu_threads: Optional[int] = None,
+    ):
+        from app.config import settings
+
         self.lang = lang
         self.reader = None
         self.engine_type = "none"
+        self.preferred = (engine or settings.ocr_engine or "paddle").lower()
+        self.rec_model = rec_model or settings.ocr_rec_model
+        self.cpu_threads = cpu_threads or settings.ocr_cpu_threads
 
         # GPU detection
         if use_gpu is None:
@@ -92,7 +107,36 @@ class OCREngine:
 
         self._initialize_model()
 
+    def _init_paddle_rec(self) -> bool:
+        """PaddleOCR text recognizer, run on the whole plate crop.
+
+        On real plates from the parking cameras it read 01L032DB 9/9, the
+        green 01M022836 2/2, where EasyOCR read none: it keeps the small
+        region code ("01" in its own box) together with the main part.
+        """
+        try:
+            os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+            from paddleocr import TextRecognition
+
+            logger.info(f"Initializing PaddleOCR recognizer {self.rec_model} (threads={self.cpu_threads})...")
+            kwargs = {"model_name": self.rec_model, "device": "gpu" if self.use_gpu else "cpu"}
+            try:
+                self.reader = TextRecognition(cpu_threads=self.cpu_threads, **kwargs)
+            except TypeError:
+                self.reader = TextRecognition(**kwargs)
+            self.engine_type = "paddle_rec"
+            self.reader.predict(np.full((48, 160, 3), 255, dtype=np.uint8))
+            logger.info("PaddleOCR recognizer ready")
+            return True
+        except Exception as e:
+            logger.warning(f"PaddleOCR recognizer unavailable ({e}); falling back to EasyOCR")
+            self.reader = None
+            self.engine_type = "none"
+            return False
+
     def _initialize_model(self) -> None:
+        if self.preferred == "paddle" and self._init_paddle_rec():
+            return
         # 1. Try EasyOCR (native PyTorch, highly reliable)
         try:
             import easyocr
@@ -139,7 +183,16 @@ class OCREngine:
 
         results: List[OCRResult] = []
         try:
-            if self.engine_type == "easyocr":
+            if self.engine_type == "paddle_rec":
+                img = plate_crop if plate_crop.ndim == 3 else cv2.cvtColor(plate_crop, cv2.COLOR_GRAY2BGR)
+                res = self.reader.predict(img)
+                OCR_LATENCY.labels(camera_id=camera_id).observe(time.time() - start_time)
+                for r in res:
+                    clean = re.sub(r"[^A-Za-z0-9]", "", str(r["rec_text"])).upper()
+                    if len(clean) >= 2:
+                        results.append(OCRResult(text=clean, confidence=float(r["rec_score"])))
+
+            elif self.engine_type == "easyocr":
                 # EasyOCR returns list of (bbox, text, prob)
                 ocr_res = self.reader.readtext(plate_crop, allowlist=PLATE_ALLOWLIST)
                 elapsed = time.time() - start_time
@@ -181,6 +234,24 @@ class OCREngine:
             logger.error(f"OCR recognition error ({self.engine_type}): {e}")
 
         return results
+
+
+    def recognize_plate(self, plate_crop: np.ndarray, camera_id: str = "default") -> List[OCRResult]:
+        """OCR a plate crop (BGR, a little margin around the plate), with the
+        preprocessing the active engine works best with."""
+        if plate_crop is None or plate_crop.size == 0:
+            return []
+        if self.engine_type == "paddle_rec":
+            # The recognizer takes a 48 px high text line; scale the colour
+            # crop to it without CLAHE/sharpening (they hurt this model).
+            h = plate_crop.shape[0]
+            scale = 48.0 / max(1, h)
+            img = cv2.resize(plate_crop, None, fx=scale, fy=scale,
+                             interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
+            return self.recognize(img, camera_id=camera_id)
+        from app.vision.preprocessing import preprocess_plate
+
+        return self.recognize(preprocess_plate(plate_crop, target_height=64), camera_id=camera_id)
 
 
 # Backward compatibility alias

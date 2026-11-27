@@ -102,3 +102,17 @@ def preprocess_plate(
 
     # Convert back to 3-channel BGR image since PaddleOCR expects 3-channel input
     return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+
+def plate_ocr_crop(frame: np.ndarray, bbox, pad_x: float = 0.04, pad_y: float = 0.10) -> np.ndarray:
+    """Plate crop with a margin (edge pixels repeated past the frame border)."""
+    x1, y1, x2, y2 = [int(v) for v in bbox]
+    w, h = max(1, x2 - x1), max(1, y2 - y1)
+    px, py = int(round(pad_x * w)), int(round(pad_y * h))
+    H, W = frame.shape[:2]
+    cx1, cy1, cx2, cy2 = max(0, x1 - px), max(0, y1 - py), min(W, x2 + px), min(H, y2 + py)
+    crop = frame[cy1:cy2, cx1:cx2]
+    if crop.size == 0:
+        return crop
+    return cv2.copyMakeBorder(crop, (cy1 - (y1 - py)), ((y2 + py) - cy2), (cx1 - (x1 - px)), ((x2 + px) - cx2),
+                              cv2.BORDER_REPLICATE)

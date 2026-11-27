@@ -82,3 +82,32 @@ def test_partial_read_without_region_is_not_guessed():
     for raw in ("B456CD", "1B456CD", "A123BC"):
         assert normalize_plate(raw).is_valid is False, raw
     assert normalize_plate("01B456CD").is_valid is True
+
+
+def test_region_letter_prefers_known_region():
+    # PaddleOCR sometimes reads the boxed "0" as "G": that is 01, not 61.
+    assert normalize_plate("G1H412GC").normalized == "01H412GC"
+    assert normalize_plate("O1LO32DB").normalized == "01L032DB"
+
+
+def test_special_green_plate_is_kept_as_read():
+    res = normalize_plate("01M022836")
+    assert res.is_valid and res.normalized == "01M022836" and res.plate_type == "SPECIAL"
+
+
+def test_partial_reads_are_not_plates():
+    # letter of "01M022836" missed / region missed: must not open a barrier
+    for text in ("01022836", "1022836", "L032DB", "DLDZ21B"):
+        assert normalize_plate(text).is_valid is False, text
+
+
+def test_too_many_swaps_is_not_a_plate():
+    # four letters/digits would have to change to fit a format
+    assert normalize_plate("01AB2CDE").is_valid is False
+
+
+def test_unknown_region_is_not_a_plate():
+    # live read of 01L032DB with the boxed "0" seen as "5"
+    assert normalize_plate("51L032DB").is_valid is False
+    assert normalize_plate("01L032DB").is_valid is True
+    assert normalize_plate("95A123BC").is_valid is True

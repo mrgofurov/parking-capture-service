@@ -27,6 +27,12 @@ RUN pip install --upgrade pip && \
     pip install --index-url "$TORCH_INDEX_URL" torch torchvision && \
     pip install -r requirements.txt
 
+# PaddleOCR plate recognizer (OCR_ENGINE=paddle): fetch the model at build
+# time, so the container never downloads it at start-up.
+ARG OCR_REC_MODEL=PP-OCRv6_medium_rec
+ENV PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
+RUN python -c "from paddleocr import TextRecognition; TextRecognition(model_name='${OCR_REC_MODEL}')"
+
 # Copy application source code
 COPY app/ ./app/
 COPY scripts/ ./scripts/

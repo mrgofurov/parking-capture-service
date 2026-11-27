@@ -102,7 +102,7 @@ class CameraManager:
             ocr_engine=self.ocr_engine,
             camera_id=cam_entry_id,
             camera_name=self.backend_cams.get(cam_entry_id, {}).get("name") or "Kirish Yo'lagi Kamerasi (Lane 1)",
-            camera_direction="ENTRY",
+            camera_direction=self._direction(cam_entry_id, "ENTRY"),
             current_video_file=mask_url(entry_url) if entry_url else os.path.basename(entry_vid),
         )
         self.pipelines[cam_entry_id].source_url = entry_url
@@ -120,10 +120,15 @@ class CameraManager:
             ocr_engine=self.ocr_engine,
             camera_id=cam_exit_id,
             camera_name=self.backend_cams.get(cam_exit_id, {}).get("name") or "Chiqish Yo'lagi Kamerasi (Lane 2)",
-            camera_direction="EXIT",
+            camera_direction=self._direction(cam_exit_id, "EXIT"),
             current_video_file=mask_url(exit_url) if exit_url else os.path.basename(exit_vid),
         )
         self.pipelines[cam_exit_id].source_url = exit_url
+
+    def _direction(self, camera_id: str, default: str) -> str:
+        """Lane direction from the admin panel, else the lane's default."""
+        d = str(self.backend_cams.get(camera_id, {}).get("direction") or "").upper()
+        return d if d in ("ENTRY", "EXIT") else default
 
     def apply_rtsp(self, camera_id: str, url: str, fps: Optional[int] = None) -> bool:
         """Point a lane at an RTSP stream (admin panel / config API)."""
@@ -157,6 +162,11 @@ class CameraManager:
                     continue
                 if cam.get("name"):
                     pipeline.camera_name = cam["name"]
+                direction = str(cam.get("direction") or "").upper()
+                if direction in ("ENTRY", "EXIT") and pipeline.camera_direction != direction:
+                    logger.info(f"Camera {code}: direction {pipeline.camera_direction} -> {direction}")
+                    pipeline.camera_direction = direction
+                    pipeline.state_machine.direction = direction
                 if getattr(pipeline, "source_url", "") != cam["rtsp_url"]:
                     self.apply_rtsp(code, cam["rtsp_url"])
 

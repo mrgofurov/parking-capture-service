@@ -41,3 +41,28 @@ def test_fetch_sends_token_and_handles_errors(monkeypatch):
 
     monkeypatch.setattr(backend_sync.httpx, "get", boom)
     assert fetch_backend_cameras("http://backend:8085", None) is None
+
+
+def test_sync_loop_follows_direction_and_name(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.camera import manager as mgr
+
+    sm = SimpleNamespace(direction="EXIT")
+    pipeline = SimpleNamespace(camera_name="Chiqish", camera_direction="EXIT", state_machine=sm,
+                               source_url="rtsp://cam/102")
+    m = mgr.CameraManager.__new__(mgr.CameraManager)
+    m.cfg = SimpleNamespace(camera_sync_seconds=0, backend_url="", backend_token="")
+    m.pipelines = {"cam-exit": pipeline}
+    cams = [{"code": "cam-exit", "name": "Kirish (test)", "direction": "ENTRY", "rtsp_url": "rtsp://cam/102"}]
+    monkeypatch.setattr(mgr, "fetch_backend_cameras", lambda *a, **k: cams)
+
+    async def one_round():
+        task = asyncio.create_task(m.sync_loop())
+        await asyncio.sleep(0.05)
+        task.cancel()
+
+    asyncio.run(one_round())
+    assert pipeline.camera_direction == "ENTRY" and sm.direction == "ENTRY"
+    assert pipeline.camera_name == "Kirish (test)"
