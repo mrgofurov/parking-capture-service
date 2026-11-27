@@ -22,7 +22,7 @@ from app.vision.annotator import FrameAnnotator
 from app.vision.consensus import ConsensusAggregator
 from app.vision.detector import VehicleDetection, VehicleDetector
 from app.vision.normalizer import normalize_plate
-from app.vision.ocr import OCREngine, get_ocr_engine
+from app.vision.ocr import OCREngine, assemble_plate_candidates, get_ocr_engine
 from app.vision.plate_detector import LicensePlateDetector
 from app.vision.preprocessing import preprocess_plate
 from app.vision.quality import compute_plate_quality
@@ -297,8 +297,15 @@ class VisionPipeline:
                 ocr_results = self.ocr_engine.recognize(preprocessed, camera_id=self.camera_id)
 
                 if ocr_results:
-                    best_ocr = max(ocr_results, key=lambda o: o.confidence)
-                    norm = normalize_plate(best_ocr.text)
+                    # Whole-plate candidates from the fragments (region code,
+                    # main part): the first one that is a valid plate wins.
+                    candidates = assemble_plate_candidates(ocr_results)
+                    best_ocr, norm = candidates[0], normalize_plate(candidates[0].text)
+                    for cand in candidates:
+                        cand_norm = normalize_plate(cand.text)
+                        if cand_norm.is_valid:
+                            best_ocr, norm = cand, cand_norm
+                            break
                     display_text = norm.normalized if norm.is_valid else best_ocr.text
 
                     # The detector's box is already tight around the plate. (The old

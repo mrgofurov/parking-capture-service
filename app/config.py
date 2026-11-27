@@ -41,9 +41,9 @@ class Settings(BaseSettings):
 
     # Vision & Models
     vehicle_model: str = Field(default="yolov8n.pt", alias="VEHICLE_MODEL")
-    plate_model: str = Field(default="yolov8n.pt", alias="PLATE_MODEL")
+    plate_model: str = Field(default="models/plate-yolov11n.onnx", alias="PLATE_MODEL")
     vehicle_confidence: float = Field(default=0.40, alias="VEHICLE_CONFIDENCE")
-    plate_confidence: float = Field(default=0.45, alias="PLATE_CONFIDENCE")
+    plate_confidence: float = Field(default=0.35, alias="PLATE_CONFIDENCE")
     ocr_min_confidence: float = Field(default=0.60, alias="OCR_MIN_CONFIDENCE")
 
     # Plate Quality & Cropping
@@ -71,6 +71,12 @@ class Settings(BaseSettings):
     backend_timeout_seconds: float = Field(default=4.0, alias="BACKEND_TIMEOUT_SECONDS")
     backend_max_retries: int = Field(default=3, alias="BACKEND_MAX_RETRIES")
     backend_queue_size: int = Field(default=200, alias="BACKEND_QUEUE_SIZE")
+    # Read lane cameras (RTSP URL, login) from the backend's admin settings
+    # every N seconds; 0 = only env / test videos.
+    camera_sync_seconds: int = Field(default=30, alias="CAMERA_SYNC_SECONDS")
+    # Play test-videos/ on lanes the backend has no camera for. Turn off next
+    # to real barriers: plates from a demo video would reach the backend.
+    use_test_videos: bool = Field(default=True, alias="USE_TEST_VIDEOS")
 
     # Redis (Optional)
     redis_url: Optional[str] = Field(default=None, alias="REDIS_URL")

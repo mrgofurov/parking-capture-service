@@ -65,6 +65,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.camera_manager = camera_manager
     app.state.backend = backend_client
 
+    # Follow camera changes made in the admin panel
+    sync_task = asyncio.create_task(camera_manager.sync_loop()) if settings.camera_sync_seconds > 0 else None
+
     # 5. Start background snapshot retention cleaner
     cleanup_task = asyncio.create_task(
         retention_cleanup_loop(settings.upload_dir, settings.capture_retention_days)
@@ -75,6 +78,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Graceful Shutdown
     logger.info("Shutting down Smart Parking Capture Service...")
     cleanup_task.cancel()
+    if sync_task:
+        sync_task.cancel()
     await camera_manager.stop_all()
     await backend_client.stop()
     logger.info("Smart Parking Capture Service stopped cleanly.")

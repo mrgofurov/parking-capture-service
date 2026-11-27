@@ -15,6 +15,57 @@ class OCRResult:
     bounding_box: Optional[List[Tuple[int, int]]] = None
 
 
+# Characters that can appear on an Uzbek plate. Without this list EasyOCR also
+# returns lower-case letters and symbols it then has to be cleaned of.
+PLATE_ALLOWLIST = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+# The flag block on the right of Uzbek plates reads as "UZ".
+_COUNTRY_MARKS = {"UZ", "UZB"}
+
+
+def _left_x(r: OCRResult) -> float:
+    if not r.bounding_box:
+        return 0.0
+    return min(float(p[0]) for p in r.bounding_box)
+
+
+def assemble_plate_candidates(results: List[OCRResult]) -> List[OCRResult]:
+    """
+    Turn OCR fragments into whole-plate candidates, best first.
+
+    An Uzbek plate has the region code ("01") in its own box, then the main
+    part ("H 412 GC"), then the flag with "UZ". EasyOCR returns these as
+    separate fragments; taking only the most confident one gives "H412GC",
+    which never matches a plate format. So the fragments are joined left to
+    right (country mark dropped), then shorter combinations are offered as
+    fallbacks. Confidence of a joined text is the mean of its fragments.
+    """
+    frags = [r for r in results if r.text and r.text not in _COUNTRY_MARKS]
+    if not frags:
+        return []
+    frags.sort(key=_left_x)
+
+    seen = set()
+    out: List[OCRResult] = []
+
+    def add(parts: List[OCRResult]) -> None:
+        text = "".join(p.text for p in parts)
+        if len(text) > 8 and text.endswith("UZ"):
+            text = text[:-2]
+        if text in seen:
+            return
+        seen.add(text)
+        conf = sum(p.confidence for p in parts) / len(parts)
+        out.append(OCRResult(text=text, confidence=conf, bounding_box=None))
+
+    n = len(frags)
+    # longest runs first: the whole plate, then adjacent sub-runs, then singles
+    for size in range(n, 0, -1):
+        for start in range(0, n - size + 1):
+            add(frags[start:start + size])
+    return out
+
+
 class OCREngine:
     """
     Unified OCR Engine supporting EasyOCR and PaddleOCR.
@@ -90,7 +141,7 @@ class OCREngine:
         try:
             if self.engine_type == "easyocr":
                 # EasyOCR returns list of (bbox, text, prob)
-                ocr_res = self.reader.readtext(plate_crop)
+                ocr_res = self.reader.readtext(plate_crop, allowlist=PLATE_ALLOWLIST)
                 elapsed = time.time() - start_time
                 OCR_LATENCY.labels(camera_id=camera_id).observe(elapsed)
 
@@ -104,7 +155,7 @@ class OCREngine:
 
                     # Filter and clean alphanumeric characters
                     clean_text = re.sub(r"[^A-Za-z0-9]", "", str(raw_text)).upper()
-                    if len(clean_text) >= 3:
+                    if len(clean_text) >= 2:  # region code "01" is a fragment of its own
                         results.append(
                             OCRResult(
                                 text=clean_text,

@@ -164,7 +164,8 @@ docker compose up -d --build
 | `TARGET_FPS` | `10` | Freymlarni tahlil qilish tezligi |
 | `ROI_ENABLED` | `false` | Qiziqish zonasini yoqish/o'chirish |
 | `VEHICLE_MODEL` | `yolov8n.pt` | YOLO avtomobil detektori modeli |
-| `PLATE_MODEL` | `yolov8n.pt` | YOLO davlat raqami detektori modeli |
+| `PLATE_MODEL` | `models/plate-yolov11n.onnx` | Davlat raqamini topuvchi YOLO model (Docker image ichida bor; lokalda `models/` ga qo'ying) |
+| `PLATE_CONFIDENCE` | `0.35` | Raqam modeli uchun minimal ishonch |
 | `MIN_PLATE_WIDTH` | `80` | Minimal raqam eni (px) |
 | `MIN_PLATE_HEIGHT` | `20` | Minimal raqam balandligi (px) |
 | `MIN_SHARPNESS_SCORE` | `25.0` | Laplacian blur filtri chegarasi |

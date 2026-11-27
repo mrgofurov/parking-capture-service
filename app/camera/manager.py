@@ -1,7 +1,9 @@
+import asyncio
 import glob
 import os
 from typing import Any, Dict, List, Optional, Tuple
 from app.backend.client import BackendClient
+from app.camera.backend_sync import by_code, fetch_backend_cameras, mask_url
 from app.camera.file import FileCameraStream
 from app.camera.rtsp import RTSPCameraStream
 from app.config import Settings
@@ -48,11 +50,24 @@ class CameraManager:
         self.ocr_engine = get_ocr_engine()
         logger.info("CameraManager: Shared AI models ready.")
 
+        # Cameras configured in the admin panel (code -> {rtsp_url, name, ...}).
+        # Read before the pipelines start: a lane the backend knows about goes
+        # straight to its RTSP stream and never plays a test video (whose
+        # plates would otherwise reach the backend and could open a real
+        # barrier).
+        self.backend_cams: Dict[str, Dict] = {}
+        if config.camera_sync_seconds > 0:
+            self.backend_cams = by_code(fetch_backend_cameras(config.backend_url, config.backend_token))
+            if self.backend_cams:
+                logger.info(f"Cameras from backend: {', '.join(sorted(self.backend_cams))}")
+
         # Pipelines registry: camera_id -> VisionPipeline
         self.pipelines: Dict[str, VisionPipeline] = {}
         self._init_default_cameras()
 
     def _get_default_videos(self) -> Tuple[str, str]:
+        if not self.cfg.use_test_videos:
+            return "", ""
         videos = sorted(glob.glob(os.path.join(self.videos_dir, "*.mp4")))
         entry_vid = ""
         exit_vid = ""
@@ -61,17 +76,22 @@ class CameraManager:
             exit_vid = videos[min(3, len(videos) - 1)]
         return entry_vid, exit_vid
 
+    def _stream_for(self, camera_id: str, video: str, fallback_rtsp: str):
+        """Backend RTSP if configured, else the test video, else env RTSP_URL."""
+        cam = self.backend_cams.get(camera_id)
+        if cam:
+            return RTSPCameraStream(camera_id, cam["rtsp_url"], self.cfg.target_fps), cam["rtsp_url"]
+        if video:
+            return FileCameraStream(camera_id=camera_id, file_path=video, target_fps=self.cfg.target_fps, loop=True), ""
+        url = self.cfg.rtsp_url or fallback_rtsp
+        return RTSPCameraStream(camera_id, url, self.cfg.target_fps), url
+
     def _init_default_cameras(self) -> None:
         entry_vid, exit_vid = self._get_default_videos()
 
         # Camera 1: Entry
         cam_entry_id = "cam-entry"
-        stream_entry = FileCameraStream(
-            camera_id=cam_entry_id,
-            file_path=entry_vid,
-            target_fps=self.cfg.target_fps,
-            loop=True,
-        ) if entry_vid else RTSPCameraStream(cam_entry_id, self.cfg.rtsp_url or "rtsp://localhost:554/entry", self.cfg.target_fps)
+        stream_entry, entry_url = self._stream_for(cam_entry_id, entry_vid, "rtsp://localhost:554/entry")
 
         self.pipelines[cam_entry_id] = VisionPipeline(
             config=self.cfg,
@@ -81,19 +101,15 @@ class CameraManager:
             plate_detector=self.plate_detector,
             ocr_engine=self.ocr_engine,
             camera_id=cam_entry_id,
-            camera_name="Kirish Yo'lagi Kamerasi (Lane 1)",
+            camera_name=self.backend_cams.get(cam_entry_id, {}).get("name") or "Kirish Yo'lagi Kamerasi (Lane 1)",
             camera_direction="ENTRY",
-            current_video_file=os.path.basename(entry_vid) if entry_vid else "",
+            current_video_file=mask_url(entry_url) if entry_url else os.path.basename(entry_vid),
         )
+        self.pipelines[cam_entry_id].source_url = entry_url
 
         # Camera 2: Exit
         cam_exit_id = "cam-exit"
-        stream_exit = FileCameraStream(
-            camera_id=cam_exit_id,
-            file_path=exit_vid,
-            target_fps=self.cfg.target_fps,
-            loop=True,
-        ) if exit_vid else RTSPCameraStream(cam_exit_id, self.cfg.rtsp_url or "rtsp://localhost:554/exit", self.cfg.target_fps)
+        stream_exit, exit_url = self._stream_for(cam_exit_id, exit_vid, "rtsp://localhost:554/exit")
 
         self.pipelines[cam_exit_id] = VisionPipeline(
             config=self.cfg,
@@ -103,10 +119,46 @@ class CameraManager:
             plate_detector=self.plate_detector,
             ocr_engine=self.ocr_engine,
             camera_id=cam_exit_id,
-            camera_name="Chiqish Yo'lagi Kamerasi (Lane 2)",
+            camera_name=self.backend_cams.get(cam_exit_id, {}).get("name") or "Chiqish Yo'lagi Kamerasi (Lane 2)",
             camera_direction="EXIT",
-            current_video_file=os.path.basename(exit_vid) if exit_vid else "",
+            current_video_file=mask_url(exit_url) if exit_url else os.path.basename(exit_vid),
         )
+        self.pipelines[cam_exit_id].source_url = exit_url
+
+    def apply_rtsp(self, camera_id: str, url: str, fps: Optional[int] = None) -> bool:
+        """Point a lane at an RTSP stream (admin panel / config API)."""
+        pipeline = self.pipelines.get(camera_id)
+        if not pipeline:
+            return False
+        pipeline.stream.stop()
+        stream = RTSPCameraStream(camera_id=camera_id, rtsp_url=url, target_fps=fps or self.cfg.target_fps)
+        stream.start()
+        pipeline.stream = stream
+        pipeline.source_url = url
+        pipeline.current_video_file = mask_url(url)
+        logger.info(f"Camera {camera_id} -> {mask_url(url)}")
+        return True
+
+    async def sync_loop(self) -> None:
+        """Follow camera changes made in the admin panel."""
+        interval = self.cfg.camera_sync_seconds
+        warned = set()
+        while True:
+            await asyncio.sleep(interval)
+            cams = await asyncio.to_thread(fetch_backend_cameras, self.cfg.backend_url, self.cfg.backend_token)
+            if cams is None:
+                continue
+            for code, cam in by_code(cams).items():
+                pipeline = self.pipelines.get(code)
+                if pipeline is None:
+                    if code not in warned:
+                        logger.warning(f"Backend camera '{code}' has no lane here (lanes: {', '.join(self.pipelines)})")
+                        warned.add(code)
+                    continue
+                if cam.get("name"):
+                    pipeline.camera_name = cam["name"]
+                if getattr(pipeline, "source_url", "") != cam["rtsp_url"]:
+                    self.apply_rtsp(code, cam["rtsp_url"])
 
     async def start_all(self) -> None:
         for cam_id, pipeline in self.pipelines.items():

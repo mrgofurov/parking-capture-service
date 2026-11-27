@@ -33,7 +33,15 @@ COPY scripts/ ./scripts/
 COPY .env.example ./.env
 
 # Create directories for models and snapshots
-RUN mkdir -p /models /app/snapshots
+RUN mkdir -p /models /app/models /app/snapshots
+
+# Licence-plate detector (YOLOv11n fine-tuned on plates, ONNX, AGPL-3.0):
+# https://huggingface.co/morsetechlab/yolov11-license-plate-detection
+# Pinned to a revision and checked by sha256, so a changed file fails the build.
+ARG PLATE_MODEL_URL=https://huggingface.co/morsetechlab/yolov11-license-plate-detection/resolve/251a30d7daedca065f56e04b0af04052c907c68f/license-plate-finetune-v1n.onnx
+ARG PLATE_MODEL_SHA256=693133a1db97a3ba1e90068986f80afb72c3fcddb681e57181a89a9a3dc351d6
+RUN curl -fsSL -o /app/models/plate-yolov11n.onnx "$PLATE_MODEL_URL" && \
+    echo "$PLATE_MODEL_SHA256  /app/models/plate-yolov11n.onnx" | sha256sum -c -
 
 EXPOSE 8086
 

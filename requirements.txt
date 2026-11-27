@@ -15,6 +15,10 @@ opencv-python-headless>=4.9.0.80
 torch>=2.2.0
 torchvision>=0.17.0
 ultralytics>=8.1.0
+# Runs the ONNX licence-plate model (PLATE_MODEL=*.onnx). onnx is listed so
+# ultralytics does not try to pip-install it at runtime.
+onnxruntime>=1.17.0
+onnx>=1.16.0
 paddleocr>=2.7.0
 
 # Optional Redis Cache

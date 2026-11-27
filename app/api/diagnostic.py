@@ -1,6 +1,7 @@
 import asyncio
 from typing import Any, Dict, List, Optional
 import cv2
+from app.camera.backend_sync import mask_url
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 import numpy as np
@@ -168,16 +169,8 @@ async def configure_camera(
             path = m.group(3) or ""
             url = f"rtsp://{host}:8080{path}"
 
-        pipeline.stream.stop()
-        new_stream = RTSPCameraStream(
-            camera_id=camera_id,
-            rtsp_url=url,
-            target_fps=fps,
-        )
-        new_stream.start()
-        pipeline.stream = new_stream
-        pipeline.current_video_file = url
-        return {"success": True, "message": f"Camera {camera_id} connected to RTSP stream: {url}"}
+        manager.apply_rtsp(camera_id, url, fps)
+        return {"success": True, "message": f"Camera {camera_id} connected to RTSP stream: {mask_url(url)}"}
 
     elif payload.video_file_path:
         filename = payload.video_file_path.split("/")[-1]
