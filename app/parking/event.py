@@ -37,8 +37,9 @@ class ParkingEvent(BaseModel):
             "detected_at": self.detected_at,
         }
 
-        # parking-backend parses CameraID as *uuid.UUID, so only include if valid UUID
-        if self.camera_id and UUID_REGEX.match(self.camera_id):
+        # parking-backend resolves camera_id by UUID or by camera code
+        # ("cam-entry"); the camera's configured direction wins over ours.
+        if self.camera_id:
             payload["camera_id"] = self.camera_id
 
         if self.snapshot_base64:

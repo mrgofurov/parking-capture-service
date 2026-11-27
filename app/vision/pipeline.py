@@ -81,9 +81,11 @@ class VisionPipeline:
             x2=config.roi_x2,
             y2=config.roi_y2,
         )
+        # An event is emitted only after MIN_CONSENSUS_COUNT frames agree on a
+        # valid Uzbek plate (was hard-coded to 1 frame / 0.50).
         self.consensus = ConsensusAggregator(
-            min_frames=1,  # Fast consensus for video test
-            min_confidence=0.50,
+            min_frames=max(1, config.min_consensus_count),
+            min_confidence=config.min_final_confidence,
             session_timeout=config.track_timeout_seconds,
         )
         self.state_machine = ParkingStateMachine(
@@ -145,6 +147,9 @@ class VisionPipeline:
     async def start(self) -> None:
         """Start both streaming loop and background AI worker loop."""
         self._running = True
+        # Event loop that owns the backend client; the AI worker runs in a
+        # thread and must schedule coroutines onto THIS loop.
+        self._loop = asyncio.get_running_loop()
         self.stream.start()
         self._stream_task = asyncio.create_task(self._stream_loop())
         self._ai_task = asyncio.create_task(self._ai_worker_loop())
@@ -178,11 +183,20 @@ class VisionPipeline:
             self._latest_raw_frame = raw_frame
             FRAMES_PROCESSED.labels(camera_id=self.camera_id).inc()
 
-            # Create annotated copy for live broadcast
-            annotated = raw_frame.copy()
+            # While a vehicle is tracked, show the frame the AI analysed so the
+            # boxes sit exactly on the car and plate (slightly lower FPS); with
+            # no vehicle, show the live frame at full rate.
+            snap = getattr(self, "_ai_snapshot", None)
+            if snap is not None and snap[1] and time.time() - snap[3] < 1.5:
+                base, snap_vehicles, snap_plates = snap[0], snap[1], snap[2]
+            else:
+                base, snap_vehicles, snap_plates = raw_frame, {}, {}
 
-            # 1. Draw cached vehicle bounding boxes
-            curr_vehicles = list(self.active_vehicles.items())
+            # Create annotated copy for live broadcast
+            annotated = base.copy()
+
+            # 1. Draw vehicle bounding boxes (computed on `base`)
+            curr_vehicles = list(snap_vehicles.items())
             for track_id, (bbox, cls_name, conf) in curr_vehicles:
                 FrameAnnotator.draw_vehicle(
                     annotated,
@@ -193,7 +207,7 @@ class VisionPipeline:
                 )
 
             # 2. Draw cached license plate bounding boxes & badges
-            curr_plates = list(self.active_plates.items())
+            curr_plates = list(snap_plates.items())
             for track_id, (p_bbox, p_text, p_conf) in curr_plates:
                 FrameAnnotator.draw_rounded_rect(
                     annotated,
@@ -264,6 +278,7 @@ class VisionPipeline:
 
         new_active_vehicles: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = {}
         new_active_plates: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = dict(self.active_plates)
+        frame_plates: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = {}  # found in THIS frame
 
         for trk in tracked_vehicles:
             new_active_vehicles[trk.track_id] = (trk.bounding_box, "Avto", 0.92)
@@ -286,52 +301,49 @@ class VisionPipeline:
                     norm = normalize_plate(best_ocr.text)
                     display_text = norm.normalized if norm.is_valid else best_ocr.text
 
-                    # Compute tight plate bounding box
+                    # The detector's box is already tight around the plate. (The old
+                    # OCR-based "tightening" scaled y but not x and drew the box
+                    # shifted to the right.)
                     plate_box = best_plate.bbox
-                    if best_ocr.bounding_box and len(best_ocr.bounding_box) >= 3:
-                        try:
-                            orig_h, _ = best_plate.crop.shape[:2]
-                            scale_y = orig_h / 64.0
-                            pts = best_ocr.bounding_box
-                            min_x = min(p[0] for p in pts)
-                            max_x = max(p[0] for p in pts)
-                            min_y = min(p[1] for p in pts) * scale_y
-                            max_y = max(p[1] for p in pts) * scale_y
 
-                            tight_x1 = max(0, int(best_plate.bbox[0] + min_x - 6))
-                            tight_y1 = max(0, int(best_plate.bbox[1] + min_y - 4))
-                            tight_x2 = min(frame.shape[1], int(best_plate.bbox[0] + max_x + 6))
-                            tight_y2 = min(frame.shape[0], int(best_plate.bbox[1] + max_y + 4))
-                            if tight_x2 > tight_x1 + 20 and tight_y2 > tight_y1 + 10:
-                                plate_box = (tight_x1, tight_y1, tight_x2, tight_y2)
-                        except Exception:
-                            pass
-
-                    # Check if valid plate or meaningful candidate
-                    has_digits = any(c.isdigit() for c in display_text)
-                    has_letters = any(c.isalpha() for c in display_text)
-
-                    if norm.is_valid or (len(display_text) >= 5 and has_digits and has_letters):
+                    # Overlay shows every reading; only consensus emits events.
+                    if norm.is_valid or len(display_text) >= 5:
                         new_active_plates[trk.track_id] = (plate_box, display_text, best_ocr.confidence)
+                        frame_plates[trk.track_id] = (plate_box, display_text, best_ocr.confidence)
 
-                        # Emit event if track hasn't emitted yet
-                        if trk.track_id not in self.emitted_tracks:
-                            self.emitted_tracks.add(trk.track_id)
-                            event = ParkingEvent(
-                                camera_id=self.camera_id,
-                                direction=self.camera_direction,
-                                plate_number=display_text,
-                                confidence=best_ocr.confidence,
-                                track_id=trk.track_id,
-                                sample_count=1,
-                            )
-                            self.last_confirmed_plate = display_text
-                            self.last_confirmed_time = time.time()
-                            # Dispatch event asynchronously
-                            asyncio.run_coroutine_threadsafe(
-                                self._handle_confirmed_event(event, frame),
-                                asyncio.get_event_loop(),
-                            )
+                    if norm.is_valid:
+                        try:
+                            gray = cv2.cvtColor(best_plate.crop, cv2.COLOR_BGR2GRAY) if best_plate.crop.ndim == 3 else best_plate.crop
+                            sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                        except Exception:
+                            sharpness = 0.0
+                        self.consensus.add_candidate(
+                            trk.track_id,
+                            best_ocr.text,
+                            best_ocr.confidence,
+                            float(getattr(best_plate, "confidence", 0.0)),
+                            sharpness,
+                            frame,
+                        )
+
+                    result = self.consensus.evaluate(trk.track_id)
+                    if result.confirmed and result.plate_number and trk.track_id not in self.emitted_tracks:
+                        self.emitted_tracks.add(trk.track_id)
+                        event = ParkingEvent(
+                            camera_id=self.camera_id,
+                            direction=self.camera_direction,
+                            plate_number=result.plate_number,
+                            confidence=result.confidence,
+                            track_id=str(trk.track_id),
+                            sample_count=result.sample_count,
+                        )
+                        self.last_confirmed_plate = result.plate_number
+                        self.last_confirmed_time = time.time()
+                        best = result.best_frame if result.best_frame is not None else frame
+                        loop = getattr(self, "_loop", None)
+                        if loop is not None and loop.is_running():
+                            fut = asyncio.run_coroutine_threadsafe(self._handle_confirmed_event(event, best), loop)
+                            fut.add_done_callback(self._log_dispatch_error)
 
         # Cleanup disappeared tracks
         current_ids = set(new_active_vehicles.keys())
@@ -342,6 +354,16 @@ class VisionPipeline:
 
         self.active_vehicles = new_active_vehicles
         self.active_plates = new_active_plates
+        # The frame these boxes were computed on: the stream draws boxes on THIS
+        # frame while vehicles are present, so they never lag behind the car.
+        self._ai_snapshot = (frame, dict(new_active_vehicles), frame_plates, time.time())
+
+    @staticmethod
+    def _log_dispatch_error(fut) -> None:
+        try:
+            fut.result()
+        except Exception as e:  # never lose a dispatch error silently
+            logger.error(f"Backend dispatch failed: {e}", exc_info=True)
 
     async def _handle_confirmed_event(
         self,

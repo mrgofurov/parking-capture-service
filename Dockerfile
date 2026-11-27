@@ -19,8 +19,12 @@ WORKDIR /app
 # Copy dependency requirements
 COPY requirements.txt .
 
-# Install Python dependencies (with PyTorch CPU fallback by default, compatible with NVIDIA runtime if GPU passed)
+# PyTorch comes from the CPU wheel index first: the default PyPI wheel bundles
+# ~3 GB of CUDA libraries that a server without a GPU never uses. For a GPU
+# host build with --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/cu121
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 RUN pip install --upgrade pip && \
+    pip install --index-url "$TORCH_INDEX_URL" torch torchvision && \
     pip install -r requirements.txt
 
 # Copy application source code

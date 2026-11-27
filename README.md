@@ -234,3 +234,9 @@ Confirmed Plate Numbers: 01A123BC, 01B456DD, 10X777AA
   "snapshot_base64": "/9j/4AAQSkZJRgABAQ..."
 }
 ```
+
+## VPS'ga deploy
+
+`master`ga push qilinganda `.github/workflows/deploy.yml` kodni serverga (`$DEPLOY_PATH/parking-capture-service`) ko'chiradi va `docker-compose.prod.yml` bilan ishga tushiradi. Sozlamalar serverdagi `.env` faylida turadi. Docker obrazi `torch`ning CPU versiyasi bilan yig'iladi; GPU'li server uchun `--build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/cu121` ishlating. Serverni tayyorlash va secret'lar: parking-backend repozitoriysidagi `deploy/SERVER.md`.
+
+Haqiqiy parkovkada capture-service'ni kameralar bilan bitta tarmoqdagi mini-PC'da (device-agent yonida) ishlatish kerak, chunki bulutdagi server lokal kameralarni ko'rmaydi.

@@ -67,13 +67,18 @@ def normalize_plate(raw_text: str) -> NormalizationResult:
     """
     cleaned = clean_plate_text(raw_text)
 
-    # Smart correction: If 6 characters like B456CD, region code 01 was omitted
-    if len(cleaned) == 6 and cleaned[0].isalpha() and cleaned[1:4].isdigit() and cleaned[4:6].isalpha():
-        cleaned = "01" + cleaned
-
-    # Smart correction: If 7 characters like GB456CD or 1B456CD, region code was partially captured
-    if len(cleaned) == 7 and cleaned[1].isalpha() and cleaned[2:5].isdigit() and cleaned[5:7].isalpha():
-        cleaned = "01" + cleaned[1:]
+    # A read without its region code (e.g. "B456CD" or "1B456CD") is NOT
+    # completed with a guessed "01": a car from region 30 would then be
+    # booked as 01B456CD — a different car. Partial reads stay invalid so
+    # consensus waits for a frame where the whole plate was read.
+    if len(cleaned) == 7 and cleaned[0].isdigit() and cleaned[1].isalpha() and cleaned[2:5].isdigit() and cleaned[5:7].isalpha():
+        return NormalizationResult(
+            original=raw_text,
+            normalized=cleaned,
+            is_valid=False,
+            plate_type="INVALID",
+            score_bonus=0.0,
+        )
 
     if len(cleaned) < 7 or len(cleaned) > 9:
         return NormalizationResult(

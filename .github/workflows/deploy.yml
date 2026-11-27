@@ -1,0 +1,122 @@
+name: Deploy
+
+# Checks the code, then deploys to the VPS: the code is copied with rsync to
+# $DEPLOY_PATH/parking-capture-service and started with docker compose there.
+#
+# Repository secrets: SSH_HOST, SSH_PORT, SSH_USER, SSH_KEY
+# Optional:           DEPLOY_PATH (default /var/www/smart-parking),
+#                     SSH_KNOWN_HOSTS (pinned host key; otherwise ssh-keyscan)
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-parking-capture-service
+  cancel-in-progress: false
+
+env:
+  APP_DIR: parking-capture-service
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # The full test suite needs torch / PaddleOCR (several GB); a syntax
+      # check catches broken code without installing them.
+      - name: Byte-compile
+        run: python -m compileall -q app scripts
+
+  deploy:
+    name: Deploy to VPS
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45 # the first image build installs torch
+    env:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/var/www/smart-parking' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ] || [ -z "$SSH_KEY" ]; then
+            echo "::error::SSH_HOST, SSH_USER yoki SSH_KEY secret'i kiritilmagan"
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [ -n "$SSH_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" > ~/.ssh/known_hosts
+          fi
+          cat > ~/.ssh/config <<EOF
+          Host deploy
+            HostName $SSH_HOST
+            Port $SSH_PORT
+            User $SSH_USER
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            ServerAliveInterval 30
+          EOF
+          ssh deploy "mkdir -p '$DEPLOY_PATH/$APP_DIR'"
+
+      - name: Copy code to the server
+        # .env, snapshots and downloaded models stay on the server.
+        run: |
+          rsync -az --delete \
+            --exclude '.git/' \
+            --exclude '.github/' \
+            --exclude '.env' \
+            --exclude '.venv/' \
+            --exclude '.pytest_cache/' \
+            --exclude '__pycache__/' \
+            --exclude 'snapshots/' \
+            --filter 'P /models/***' \
+            ./ "deploy:$DEPLOY_PATH/$APP_DIR/"
+
+      - name: Build and start
+        run: |
+          ssh deploy "DEPLOY_PATH='$DEPLOY_PATH' APP_DIR='$APP_DIR' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd "$DEPLOY_PATH/$APP_DIR"
+
+          if [ ! -f .env ]; then
+            cp .env.example .env
+            chmod 600 .env
+            echo "::error::$PWD/.env yo'q edi, namunadan yaratildi. Serverda kamera/video sozlamalarini to'ldirib, workflow'ni qayta ishga tushiring."
+            exit 1
+          fi
+          mkdir -p snapshots models
+
+          docker network inspect smart-parking >/dev/null 2>&1 || docker network create smart-parking
+          docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
+          docker image prune -f >/dev/null
+
+          # model loading takes a while on the first start
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8086/health >/dev/null 2>&1; then
+              echo "Capture-service ishlayapti"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::Capture-service 3 daqiqada javob bermadi"
+          docker compose -f docker-compose.prod.yml logs --tail=100 capture
+          exit 1
+          REMOTE

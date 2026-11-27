@@ -1,0 +1,35 @@
+# Production (VPS). Deployed by .github/workflows/deploy.yml into
+# $DEPLOY_PATH/parking-capture-service; settings come from .env next to this
+# file (template: .env.example). It sends plates to the backend over the
+# shared "smart-parking" network.
+#
+# Note: on a cloud server it can only read cameras it can reach (RTSP over
+# the internet / VPN, or VIDEO_FILE). At a parking with a device-agent, run it
+# on the parking's mini-PC instead and set BACKEND_URL=http://<agent-ip>:8090.
+name: smart-parking-capture
+
+services:
+  capture:
+    build: .
+    container_name: parking_capture_service
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      BACKEND_URL: http://parking_backend:8085
+      TZ: ${TZ:-Asia/Tashkent}
+    ports:
+      - "127.0.0.1:8086:8086"
+    volumes:
+      - ./snapshots:/app/snapshots
+      - ./models:/models
+    networks:
+      - smart-parking
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+networks:
+  smart-parking:
+    external: true

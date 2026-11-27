@@ -6,6 +6,10 @@ import torch
 
 from app.utils.logging import logger
 from app.utils.metrics import PLATE_DETECTIONS
+from app.vision.plate_localizer import localize_plates
+
+# Classical localiser candidates below this score are not worth an OCR call.
+LOCALIZER_MIN_SCORE = 0.40
 
 
 @dataclass
@@ -43,7 +47,19 @@ class LicensePlateDetector:
         try:
             from ultralytics import YOLO
             logger.info(f"Loading YOLO License Plate Detector from {self.model_path} on {self.device}...")
-            self.model = YOLO(self.model_path)
+            model = YOLO(self.model_path)
+            names = [str(n).lower() for n in getattr(model, "names", {}).values()]
+            if not any(("plate" in n) or ("license" in n) or ("licence" in n) or n in ("lp", "number") for n in names):
+                # e.g. the stock COCO yolov8n.pt: it has no plate class, so its
+                # boxes (cars, people…) are never plates. Use the classical
+                # localiser instead of pretending.
+                logger.warning(
+                    f"'{self.model_path}' has no licence-plate class (classes: {names[:5]}…). "
+                    "Using the classical plate localiser. Set PLATE_MODEL to a plate-detection model for best accuracy."
+                )
+                self.model = None
+                return
+            self.model = model
             logger.info(f"YOLO License Plate Detector loaded successfully on {self.device}")
         except Exception as e:
             logger.warning(
@@ -112,24 +128,16 @@ class LicensePlateDetector:
             except Exception as e:
                 logger.debug(f"Plate inference error on crop: {e}")
 
-        # Fallback / heuristic when no dedicated plate model is loaded:
-        # In cars, the license plate is typically in the lower 40% of the vehicle box
-        crop_h = vy2 - vy1
-        crop_w = vx2 - vx1
-        plate_y1 = int(vy1 + crop_h * 0.55)
-        plate_y2 = int(vy1 + crop_h * 0.95)
-        plate_x1 = int(vx1 + crop_w * 0.20)
-        plate_x2 = int(vx1 + crop_w * 0.80)
-
-        heuristic_crop = frame[plate_y1:plate_y2, plate_x1:plate_x2]
-        if heuristic_crop.size > 0:
+        # No plate model (or it found nothing): classical localiser.
+        detections: List[PlateDetection] = []
+        for cand in localize_plates(vehicle_crop, max_candidates=2):
+            if cand.score < LOCALIZER_MIN_SCORE:
+                continue
+            lx1, ly1, lx2, ly2 = cand.bbox
+            fx1, fy1, fx2, fy2 = vx1 + lx1, vy1 + ly1, vx1 + lx2, vy1 + ly2
+            crop = frame[fy1:fy2, fx1:fx2]
+            if crop.size == 0:
+                continue
+            detections.append(PlateDetection(bbox=(fx1, fy1, fx2, fy2), confidence=cand.score, crop=crop))
             PLATE_DETECTIONS.labels(camera_id=camera_id).inc()
-            return [
-                PlateDetection(
-                    bbox=(plate_x1, plate_y1, plate_x2, plate_y2),
-                    confidence=0.50,
-                    crop=heuristic_crop,
-                )
-            ]
-
-        return []
+        return detections

@@ -74,3 +74,11 @@ def test_invalid_plates_filtered():
         res = normalize_plate(case)
         assert res.is_valid is False, f"Expected {case} to be invalid"
         assert res.plate_type == "INVALID"
+
+
+def test_partial_read_without_region_is_not_guessed():
+    # "B456CD" could be 30B456CD as well as 01B456CD — never invent the region.
+    from app.vision.normalizer import normalize_plate
+    for raw in ("B456CD", "1B456CD", "A123BC"):
+        assert normalize_plate(raw).is_valid is False, raw
+    assert normalize_plate("01B456CD").is_valid is True
