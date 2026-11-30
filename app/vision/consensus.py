@@ -192,6 +192,12 @@ class ConsensusAggregator:
                 reason="Barcha olingan freymlardagi raqamlar formati yaroqsiz",
             )
 
+        # A track with an Uzbek reading is an Uzbek car: its odd reads that
+        # passed as foreign (a misread the guards missed) never win.
+        if any(g["plate_type"] != "FOREIGN" for g in groups.values()):
+            groups = {k: g for k, g in groups.items() if g["plate_type"] != "FOREIGN"}
+            total_valid = sum(g["count"] for g in groups.values())
+
         # Select winning candidate based on weighted score:
         # 50% avg confidence + 25% frequency ratio + 15% detector conf + 10% sample count bonus
         best_plate = None
@@ -221,7 +227,10 @@ class ConsensusAggregator:
                 best_group = g
 
         final_confidence = round(best_score, 4)
-        has_enough_frames = best_group["count"] >= self.min_frames
+        # A foreign plate is taken as read, with no format to correct it
+        # against, so it needs one more agreeing frame.
+        required_frames = self.min_frames + (1 if best_group["plate_type"] == "FOREIGN" else 0)
+        has_enough_frames = best_group["count"] >= required_frames
         meets_confidence = final_confidence >= self.min_confidence
         raw = best_group["raw_texts"][0] if best_group["raw_texts"] else best_plate
 

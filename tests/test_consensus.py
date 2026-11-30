@@ -70,3 +70,30 @@ def test_consensus_insufficient_confidence():
     res = agg.evaluate("veh-3")
     assert res.confirmed is False
     assert res.confidence < 0.90
+
+
+def _add(agg, track, text, conf=0.92):
+    agg.add_candidate(track_id=track, raw_text=text, ocr_confidence=conf,
+                      plate_confidence=0.9, sharpness=80.0, frame=None)
+
+
+def test_foreign_plate_needs_one_more_frame():
+    agg = ConsensusAggregator(min_frames=2, min_confidence=0.75)
+    _add(agg, "veh-f", "A123BC77")
+    _add(agg, "veh-f", "A123BC77")
+    assert agg.evaluate("veh-f").confirmed is False
+    _add(agg, "veh-f", "A123BC77")
+    res = agg.evaluate("veh-f")
+    assert res.confirmed is True
+    assert res.plate_number == "A123BC77"
+
+
+def test_uzbek_reading_beats_foreign_reads_of_same_car():
+    agg = ConsensusAggregator(min_frames=2, min_confidence=0.75)
+    for _ in range(4):
+        _add(agg, "veh-u", "A123BC01", conf=0.97)  # odd read that passes as foreign
+    _add(agg, "veh-u", "01A123BC", conf=0.85)
+    _add(agg, "veh-u", "01A123BC", conf=0.85)
+    res = agg.evaluate("veh-u")
+    assert res.confirmed is True
+    assert res.plate_number == "01A123BC"

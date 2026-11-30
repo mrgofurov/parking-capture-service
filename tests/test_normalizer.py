@@ -111,3 +111,44 @@ def test_unknown_region_is_not_a_plate():
     assert normalize_plate("51L032DB").is_valid is False
     assert normalize_plate("01L032DB").is_valid is True
     assert normalize_plate("95A123BC").is_valid is True
+
+
+def test_foreign_plates_are_kept_as_read():
+    cases = {
+        "A123BC77": "A123BC77",      # Russia
+        "A123BC777": "A123BC777",    # Russia, 3-digit region
+        "A123BC77RUS": "A123BC77",   # country mark glued on
+        "123ABC02": "123ABC02",      # Kazakhstan
+        "KZ123ABC02": "123ABC02",
+        "1234AB01": "1234AB01",      # Tajikistan
+        "AG1234": "AG1234",          # Turkmenistan
+        "10AB123": "10AB123",        # Azerbaijan
+        "34ABC123": "34ABC123",      # Turkey
+    }
+    for raw, expected in cases.items():
+        res = normalize_plate(raw)
+        assert res.is_valid is True, raw
+        assert res.plate_type == "FOREIGN", raw
+        assert res.normalized == expected, raw
+        assert res.score_bonus == 0.0
+
+
+def test_misread_uzbek_plate_is_not_foreign():
+    # region missed or garbled, too many swaps, noise around a plate, a
+    # special plate without its region: all reads of Uzbek plates
+    for raw in ("B456CD", "1B456CD", "0XL032DB", "51L032DB", "55A123BC",
+                "01AB2CDE", "01A123BCXY", "M022836", "X1M022836", "O1A1Z3BCQ",
+                "01A123B", "1A123B", "01123AB", "A123B"):
+        assert normalize_plate(raw).is_valid is False, raw
+
+
+def test_foreign_needs_letters_and_digits():
+    for raw in ("1234567", "PARKING", "AB1", "MF456", "12345678901"):
+        assert normalize_plate(raw).is_valid is False, raw
+
+
+def test_foreign_plates_can_be_switched_off(monkeypatch):
+    from app.vision import normalizer
+    monkeypatch.setattr(normalizer, "FOREIGN_PLATES", False)
+    assert normalize_plate("A123BC77").is_valid is False
+    assert normalize_plate("01A123BC").is_valid is True

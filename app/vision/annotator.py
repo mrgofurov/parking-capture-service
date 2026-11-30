@@ -1,3 +1,4 @@
+import re
 import time
 from typing import List, Optional, Tuple
 import cv2
@@ -62,7 +63,8 @@ class FrameAnnotator:
 
         # Format Uzbek plate format if matching 8 characters e.g. 01A777AA -> 01 | A 777 AA
         formatted = clean_text
-        if len(clean_text) == 8 and clean_text[:2].isdigit():
+        # (foreign plates such as "34ABC123" or "123ABC02" are shown as read)
+        if re.match(r"^\d{2}([A-Z]\d{3}[A-Z]{2}|\d{3}[A-Z]{3})$", clean_text):
             formatted = f"{clean_text[:2]} | {clean_text[2:]}"
 
         font = cv2.FONT_HERSHEY_SIMPLEX

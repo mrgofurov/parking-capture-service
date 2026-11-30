@@ -82,6 +82,7 @@ Ushbu mikroxizmat IP/RTSP kameralar yoki video fayllar orqali avtoturargohga kir
    - PaddleOCR startup vaqtida bir marta yuklanadi (har freymda qayta yuklanmaydi).
    - O'zbekiston jismoniy (`01A123BC`) va yuridik (`01123ABC`) shaxslar formatini tekshiradi.
    - Pozitsion simvol xatoliklarini to'g'rilaydi: `O` $\leftrightarrow$ `0`, `I` $\leftrightarrow$ `1`, `B` $\leftrightarrow$ `8`, `S` $\leftrightarrow$ `5`, `Z` $\leftrightarrow$ `2`.
+   - Chet el raqamlarini ham qabul qiladi (Rossiya `A123BC77`, Qozog'iston `123ABC02`, Tojikiston, Turkmaniston va h.k.): ular o'qilganicha olinadi, harf/raqam almashtirilmaydi va tasdiqlash uchun bitta ortiqcha freym kerak. Xato o'qilgan O'zbek raqamiga o'xshagan matn (`B456CD`, `0XL032DB`) chet el raqami sifatida o'tmaydi. `FOREIGN_PLATES=false` faqat O'zbek raqamlariga qaytaradi.
 
 5. **Multi-Frame Consensus & Eng Yaxshi Freym (Best Frame)**:
    - Bitta freymga ishonib xato event chiqarmaydi; kamida `MIN_CONSENSUS_COUNT` ta freymdan tasdiq kutadi.
@@ -165,6 +166,7 @@ docker compose up -d --build
 | `ROI_ENABLED` | `false` | Qiziqish zonasini yoqish/o'chirish |
 | `VEHICLE_MODEL` | `yolov8n.pt` | YOLO avtomobil detektori modeli |
 | `PLATE_MODEL` | `models/plate-yolov11n.onnx` | Davlat raqamini topuvchi YOLO model (Docker image ichida bor; lokalda `models/` ga qo'ying) |
+| `FOREIGN_PLATES` | `true` | Chet el raqamlarini ham qabul qilish (`false` — faqat O'zbek raqamlari) |
 | `PLATE_CONFIDENCE` | `0.35` | Raqam modeli uchun minimal ishonch |
 | `MIN_PLATE_WIDTH` | `80` | Minimal raqam eni (px) |
 | `MIN_PLATE_HEIGHT` | `20` | Minimal raqam balandligi (px) |
