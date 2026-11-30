@@ -48,7 +48,11 @@ class Settings(BaseSettings):
     # Plate OCR: "paddle" = PaddleOCR text recognizer on the whole plate (best
     # on real Uzbek plates), "easyocr" = the older EasyOCR reader.
     ocr_engine: str = Field(default="paddle", alias="OCR_ENGINE")
-    ocr_rec_model: str = Field(default="PP-OCRv6_medium_rec", alias="OCR_REC_MODEL")
+    # PP-OCRv6_small_rec: same plates read as medium (98.9% of 456 snapshot
+    # crops, the normalizer fixes its "G1" region reads) in ~15 ms instead of
+    # ~270 ms per plate on CPU. More threads made it slower (oneDNN overhead
+    # on such small inputs); keep 1.
+    ocr_rec_model: str = Field(default="PP-OCRv6_small_rec", alias="OCR_REC_MODEL")
     ocr_cpu_threads: int = Field(default=1, alias="OCR_CPU_THREADS")
 
     # Plate Quality & Cropping

@@ -29,7 +29,7 @@ RUN pip install --upgrade pip && \
 
 # PaddleOCR plate recognizer (OCR_ENGINE=paddle): fetch the model at build
 # time, so the container never downloads it at start-up.
-ARG OCR_REC_MODEL=PP-OCRv6_medium_rec
+ARG OCR_REC_MODEL=PP-OCRv6_small_rec
 ENV PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
 RUN python -c "from paddleocr import TextRecognition; TextRecognition(model_name='${OCR_REC_MODEL}')"
 
