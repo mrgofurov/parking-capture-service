@@ -1,0 +1,36 @@
+# Parking mini-PC (edge). One container runs both lanes (cam-entry, cam-exit).
+# Each lane's RTSP URL and camera login come from the admin panel (camera code
+# cam-entry / cam-exit), read through the device-agent on this same machine
+# (:8090), which also forwards plate events to the cloud and queues them while
+# the internet is down.
+#
+#   cp .env.example .env
+#   docker compose -f docker-compose.edge.yml up -d --build
+name: smart-parking-edge
+
+services:
+  capture:
+    build: .
+    image: parking-capture-service:edge
+    container_name: parking_capture_service
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # The device-agent on the host; overrides BACKEND_URL from .env.
+      BACKEND_URL: http://host.docker.internal:8090
+      # Real barriers: never play demo videos, whose plates would reach the backend.
+      USE_TEST_VIDEOS: "false"
+      CAMERA_SYNC_SECONDS: "30"
+      TZ: Asia/Tashkent
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      # Diagnostics UI/API; open it from a laptop with: ssh -L 8086:localhost:8086 user@<pc>
+      - "127.0.0.1:8086:8086"
+    volumes:
+      - ./snapshots:/app/snapshots
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

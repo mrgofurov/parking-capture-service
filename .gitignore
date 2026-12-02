@@ -46,3 +46,7 @@ snapshots/*
 !snapshots/.gitkeep
 output/*
 !output/.gitkeep
+
+# local benchmark media and results
+testdata/
+bench_out/

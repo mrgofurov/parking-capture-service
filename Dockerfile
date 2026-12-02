@@ -44,10 +44,20 @@ RUN mkdir -p /models /app/models /app/snapshots
 # Licence-plate detector (YOLOv11n fine-tuned on plates, ONNX, AGPL-3.0):
 # https://huggingface.co/morsetechlab/yolov11-license-plate-detection
 # Pinned to a revision and checked by sha256, so a changed file fails the build.
+# A copy already in models/ is used as is (some networks cannot resolve
+# huggingface.co); otherwise it is downloaded.
+COPY models/ ./models/
 ARG PLATE_MODEL_URL=https://huggingface.co/morsetechlab/yolov11-license-plate-detection/resolve/251a30d7daedca065f56e04b0af04052c907c68f/license-plate-finetune-v1n.onnx
 ARG PLATE_MODEL_SHA256=693133a1db97a3ba1e90068986f80afb72c3fcddb681e57181a89a9a3dc351d6
-RUN curl -fsSL -o /app/models/plate-yolov11n.onnx "$PLATE_MODEL_URL" && \
+RUN if [ ! -f /app/models/plate-yolov11n.onnx ]; then \
+        curl -fsSL -o /app/models/plate-yolov11n.onnx "$PLATE_MODEL_URL"; \
+    fi && \
     echo "$PLATE_MODEL_SHA256  /app/models/plate-yolov11n.onnx" | sha256sum -c -
+
+# Vehicle detector: models/yolov8n.pt when present (put it there on PCs whose
+# network cannot reach GitHub), else Ultralytics downloads it at start-up.
+# Weights are not in git, so the image must build without it (VPS deploy).
+RUN if [ -f /app/models/yolov8n.pt ]; then cp /app/models/yolov8n.pt /app/yolov8n.pt; fi
 
 EXPOSE 8086
 

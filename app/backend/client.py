@@ -65,6 +65,20 @@ class BackendClient:
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
 
+    async def lane_clear(self, camera_id: str) -> bool:
+        """The camera no longer sees a car: the backend sends its monitor home."""
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.post(
+                    f"{self.base_url}/api/v1/anpr/lane-clear",
+                    params={"camera_id": camera_id},
+                    headers=self._get_headers(),
+                )
+                return resp.status_code == 200
+        except Exception as e:
+            logger.debug(f"lane-clear for {camera_id} failed: {e}")
+            return False
+
     async def send_heartbeat(self, camera_id: Optional[str] = None) -> bool:
         """Send camera heartbeat to parking-backend."""
         try:
