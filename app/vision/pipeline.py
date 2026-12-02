@@ -10,6 +10,7 @@ from app.config import Settings
 from app.parking.deduplication import DeduplicationManager
 from app.parking.event import ParkingEvent
 from app.parking.state import ParkingStateMachine
+from app.parking.approach import ApproachGuard
 from app.parking.zone import ROIZone
 from app.utils.image import encode_image_to_base64, encode_image_to_jpeg, save_snapshot
 from app.utils.logging import logger, log_event
@@ -21,10 +22,10 @@ from app.utils.metrics import (
 from app.vision.annotator import FrameAnnotator
 from app.vision.consensus import ConsensusAggregator
 from app.vision.detector import VehicleDetection, VehicleDetector
-from app.vision.normalizer import normalize_plate
-from app.vision.ocr import OCREngine, assemble_plate_candidates, get_ocr_engine
+from app.vision.ocr import OCREngine, get_ocr_engine
+from app.vision.distance import distance_m
 from app.vision.plate_detector import LicensePlateDetector
-from app.vision.preprocessing import plate_ocr_crop
+from app.vision.plate_read import read_plate
 from app.vision.quality import compute_plate_quality
 from app.vision.tracker import VehicleTracker
 
@@ -95,6 +96,14 @@ class VisionPipeline:
             roi_zone=self.roi,
             track_timeout=config.track_timeout_seconds,
         )
+        # Entry camera by the road: cars only driving past must never open the
+        # barrier (app/parking/approach.py).
+        self.approach = ApproachGuard(
+            near_plate_px=config.approach_near_plate_px,
+            min_growth=config.approach_min_growth,
+            max_lateral=config.approach_max_lateral,
+        )
+        self._held_logged: set = set()
         self.dedup = DeduplicationManager(
             cooldown_seconds=config.event_cooldown_seconds,
             redis_url=config.redis_url,
@@ -108,6 +117,10 @@ class VisionPipeline:
 
         # Latest frames & thread-safe detection caches
         self._latest_raw_frame: Optional[np.ndarray] = None
+        # lane-clear: a car's plate was in view, and when it was last seen
+        self._plate_in_view = False
+        self._last_plate_at = 0.0
+        self._lane_clear_sent = False
         self.latest_frame: Optional[np.ndarray] = None
         self.active_vehicles: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = {}  # track_id -> (bbox, cls, conf)
         self.active_plates: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = {}    # track_id -> (p_bbox, text, conf)
@@ -263,7 +276,26 @@ class VisionPipeline:
             except Exception as e:
                 logger.error(f"Error in AI worker for {self.camera_id}: {e}", exc_info=True)
 
+            self._check_lane_clear(time.time())
+
             await asyncio.sleep(0.01)
+
+    def _check_lane_clear(self, now: float) -> None:
+        """A plate was in view and has now been gone for LANE_CLEAR_SECONDS:
+        report once that the lane is clear (the backend takes an unpaid QR
+        off this lane's monitor)."""
+        if self._plate_in_view:
+            self._last_plate_at = now
+            self._lane_clear_sent = False
+            return
+        wait = getattr(self.cfg, "lane_clear_seconds", 10)
+        if wait <= 0 or self._lane_clear_sent or not self._last_plate_at:
+            return
+        if now - self._last_plate_at >= wait:
+            self._lane_clear_sent = True
+            if getattr(self, "dedup", None) is not None:
+                self.dedup.forget_camera(self.camera_id)
+            asyncio.create_task(self.backend.lane_clear(self.camera_id))
 
     def _process_ai_sync(self, frame: np.ndarray) -> None:
         """Synchronous AI inference executed inside thread pool."""
@@ -279,10 +311,12 @@ class VisionPipeline:
         new_active_vehicles: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = {}
         new_active_plates: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = dict(self.active_plates)
         frame_plates: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = {}  # found in THIS frame
+        plate_seen = False
 
         for trk in tracked_vehicles:
             new_active_vehicles[trk.track_id] = (trk.bounding_box, "Avto", 0.92)
             vehicle_obj = self.state_machine.update_vehicle(trk.track_id, trk.bounding_box)
+            self.approach.update(str(trk.track_id), trk.bounding_box, time.monotonic())
 
             # 4. Detect License Plate inside vehicle crop
             plate_dets = self.plate_detector.detect_in_vehicle_crop(
@@ -290,24 +324,25 @@ class VisionPipeline:
             )
 
             if plate_dets:
+                plate_seen = True
                 best_plate = max(plate_dets, key=lambda p: p.confidence)
 
-                # OCR on the plate with a small margin: the detector's box is
-                # tight and cuts into the region code's frame.
-                ocr_results = self.ocr_engine.recognize_plate(
-                    plate_ocr_crop(frame, best_plate.bbox), camera_id=self.camera_id
-                )
+                # Too far (a car on the street, far behind in the queue): not
+                # this lane's car yet — don't spend OCR on it.
+                if self._too_far(best_plate.bbox):
+                    continue
 
-                if ocr_results:
-                    # Whole-plate candidates from the fragments (region code,
-                    # main part): the first one that is a valid plate wins.
-                    candidates = assemble_plate_candidates(ocr_results)
-                    best_ocr, norm = candidates[0], normalize_plate(candidates[0].text)
-                    for cand in candidates:
-                        cand_norm = normalize_plate(cand.text)
-                        if cand_norm.is_valid:
-                            best_ocr, norm = cand, cand_norm
-                            break
+                # OCR on the plate with a small margin (the detector's box is
+                # tight and cuts into the region code's frame), flattened first
+                # when PLATE_RECTIFY is on. Whole-plate candidates are assembled
+                # from the fragments; the first valid plate wins.
+                read = read_plate(frame, best_plate.bbox, self.ocr_engine,
+                                  mode=self.cfg.plate_rectify, focal_px=self.cfg.plate_focal_px,
+                                  camera_id=self.camera_id,
+                                  region_recovery=self.cfg.plate_region_recovery)
+
+                if read.best is not None:
+                    best_ocr, norm = read.best, read.norm
                     display_text = norm.normalized if norm.is_valid else best_ocr.text
 
                     # The detector's box is already tight around the plate. (The old
@@ -337,6 +372,15 @@ class VisionPipeline:
 
                     result = self.consensus.evaluate(trk.track_id)
                     if result.confirmed and result.plate_number and trk.track_id not in self.emitted_tracks:
+                        allowed, why = (True, None)
+                        if self._approach_guard_on():
+                            allowed, why = self.approach.check(
+                                str(trk.track_id), float(best_plate.bbox[3] - best_plate.bbox[1]), time.monotonic())
+                        if not allowed:
+                            if trk.track_id not in self._held_logged:
+                                self._held_logged.add(trk.track_id)
+                                logger.info(f"[{self.camera_id}] {result.plate_number} yuborilmadi: {why}")
+                            continue
                         self.emitted_tracks.add(trk.track_id)
                         event = ParkingEvent(
                             camera_id=self.camera_id,
@@ -360,12 +404,30 @@ class VisionPipeline:
         for tid in stale_plates:
             del new_active_plates[tid]
             self.emitted_tracks.discard(tid)
+        self.approach.retain(str(t) for t in current_ids)
+        self._held_logged &= current_ids
 
         self.active_vehicles = new_active_vehicles
         self.active_plates = new_active_plates
+        self._plate_in_view = plate_seen
         # The frame these boxes were computed on: the stream draws boxes on THIS
         # frame while vehicles are present, so they never lag behind the car.
         self._ai_snapshot = (frame, dict(new_active_vehicles), frame_plates, time.time())
+
+    def _approach_guard_on(self) -> bool:
+        """APPROACH_GUARD for this lane now (the direction can change from the
+        admin panel at run time; it comes upper-case from the backend)."""
+        mode = str(self.cfg.approach_guard or "entry").lower()
+        return mode == "both" or (mode == "entry" and str(self.camera_direction).lower() == "entry")
+
+    def _too_far(self, plate_bbox) -> bool:
+        """Plate farther than MAX_PLATE_DISTANCE_M (box height is a little
+        taller than the plate, so this errs on the near side)."""
+        limit, focal = self.cfg.max_plate_distance_m, self.cfg.plate_focal_px
+        if limit <= 0 or focal <= 0:
+            return False
+        d = distance_m(float(plate_bbox[3] - plate_bbox[1]), focal)
+        return d is not None and d > limit
 
     @staticmethod
     def _log_dispatch_error(fut) -> None:

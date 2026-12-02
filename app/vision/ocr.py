@@ -242,16 +242,36 @@ class OCREngine:
         if plate_crop is None or plate_crop.size == 0:
             return []
         if self.engine_type == "paddle_rec":
-            # The recognizer takes a 48 px high text line; scale the colour
-            # crop to it without CLAHE/sharpening (they hurt this model).
-            h = plate_crop.shape[0]
-            scale = 48.0 / max(1, h)
-            img = cv2.resize(plate_crop, None, fx=scale, fy=scale,
-                             interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
-            return self.recognize(img, camera_id=camera_id)
+            return self.recognize(self.to_line(plate_crop), camera_id=camera_id)
         from app.vision.preprocessing import preprocess_plate
 
         return self.recognize(preprocess_plate(plate_crop, target_height=64), camera_id=camera_id)
+
+    @staticmethod
+    def to_line(plate_crop: np.ndarray) -> np.ndarray:
+        """The PaddleOCR recognizer takes a 48 px high text line: scale the
+        colour crop to it without CLAHE/sharpening (they hurt this model)."""
+        scale = 48.0 / max(1, plate_crop.shape[0])
+        return cv2.resize(plate_crop, None, fx=scale, fy=scale,
+                          interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
+
+    def line_probs(self, line: np.ndarray) -> Optional[np.ndarray]:
+        """Per-step character probabilities of a 48 px line, reduced to
+        blank / digits / letters / other (region_recovery.reduce_probs).
+        PaddleOCR recognizer only; None for other engines or on error."""
+        if self.engine_type != "paddle_rec" or line is None or line.size == 0:
+            return None
+        from app.vision.region_recovery import reduce_probs
+
+        try:
+            p = self.reader.paddlex_predictor
+            img = line if line.ndim == 3 else cv2.cvtColor(line, cv2.COLOR_GRAY2BGR)
+            raw = p.pre_tfs["Read"](imgs=[img])
+            x = p.pre_tfs["ToBatch"](imgs=p.pre_tfs["ReisizeNorm"](imgs=raw))
+            return reduce_probs(np.array(p.runner(x=x)[0])[0], p.post_op.character)
+        except Exception as e:
+            logger.warning(f"OCR line probabilities unavailable: {e}")
+            return None
 
 
 # Backward compatibility alias

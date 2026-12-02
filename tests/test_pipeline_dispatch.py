@@ -99,3 +99,107 @@ async def test_invalid_text_never_dispatched():
     p, backend = _pipeline("MF456")
     await _run_frames(p, 5)
     assert backend.events == []
+
+
+def test_lane_clear_is_reported_once_after_the_car_left(monkeypatch):
+    import asyncio
+    from app.vision.pipeline import VisionPipeline
+
+    calls = []
+
+    class _Backend:
+        async def lane_clear(self, camera_id):
+            calls.append(camera_id)
+            return True
+
+    p = VisionPipeline.__new__(VisionPipeline)
+    p.cfg = SimpleNamespace(lane_clear_seconds=10)
+    p.camera_id = "cam-exit"
+    p.backend = _Backend()
+    p._plate_in_view, p._last_plate_at, p._lane_clear_sent = False, 0.0, False
+
+    async def run():
+        p._check_lane_clear(100.0)          # nothing seen yet: no report
+        p._plate_in_view = True
+        p._check_lane_clear(101.0)          # car at the gate
+        p._plate_in_view = False
+        p._check_lane_clear(105.0)          # gone 4 s: still waiting
+        p._check_lane_clear(112.0)          # gone 11 s: report
+        p._check_lane_clear(130.0)          # only once
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert calls == ["cam-exit"]
+
+
+# ---- entry lane by the road: cars driving past never open the barrier ----
+
+class _MovingVehicle:
+    """Vehicle box per frame from a list; plate box tied to it."""
+
+    def __init__(self, boxes, plate_h):
+        self.boxes, self.i, self.plate_h = boxes, 0, plate_h
+
+    def detect(self, frame, camera_id=None):
+        b = self.boxes[min(self.i, len(self.boxes) - 1)]
+        self.i += 1
+        return [SimpleNamespace(bbox=b, confidence=0.9, class_name="car")]
+
+
+def _entry_pipeline(boxes, plate_h, guard="entry", direction="ENTRY"):
+    cfg = Settings(MIN_CONSENSUS_COUNT=2, MIN_FINAL_CONFIDENCE=0.5, STORAGE_BEST_FRAME=False, APPROACH_GUARD=guard)
+    backend = _Backend()
+    veh = _MovingVehicle(boxes, plate_h)
+
+    class _Plates:
+        def detect_in_vehicle_crop(self, frame, bbox, camera_id=None):
+            x1, y1, x2, y2 = bbox
+            crop = (np.random.rand(40, 160, 3) * 255).astype(np.uint8)
+            return [SimpleNamespace(bbox=(x1 + 10, y2 - plate_h - 5, x1 + 10 + 4 * plate_h, y2 - 5), crop=crop, confidence=0.9)]
+
+    p = VisionPipeline(config=cfg, camera_stream=_Stream(), backend_client=backend, vehicle_detector=veh,
+                       plate_detector=_Plates(), ocr_engine=_OCR("01A777AA"), camera_id="cam-entry",
+                       camera_direction=direction)
+    p.tracker = _Tracker()
+    return p, backend
+
+
+async def _run_timed(p, n, dt=0.25):
+    p._loop = asyncio.get_running_loop()
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    for _ in range(n):
+        await asyncio.to_thread(p._process_ai_sync, frame)
+        await asyncio.sleep(dt)
+    await asyncio.sleep(0.2)
+
+
+PASSING = [(100 + 120 * i, 200, 300 + 120 * i, 300) for i in range(8)]       # sideways, same size
+APPROACHING = [(500, 200 + 10 * i, 700 + 10 * i, 300 + 25 * i) for i in range(8)]  # comes closer
+
+
+async def test_car_passing_on_the_road_is_not_sent():
+    p, backend = _entry_pipeline(PASSING, plate_h=16)
+    await _run_timed(p, 8)
+    assert backend.events == []
+
+
+async def test_car_coming_into_the_lane_is_sent():
+    p, backend = _entry_pipeline(APPROACHING, plate_h=16)
+    await _run_timed(p, 8)
+    assert [e.plate_number for e in backend.events] == ["01A777AA"]
+
+
+async def test_car_standing_at_the_barrier_is_sent():
+    still = [(500, 300, 900, 600)] * 4
+    p, backend = _entry_pipeline(still, plate_h=40)
+    await _run_timed(p, 4, dt=0.05)
+    assert len(backend.events) == 1
+
+
+async def test_guard_off_and_exit_lane_unaffected():
+    p, backend = _entry_pipeline(PASSING, plate_h=16, guard="off")
+    await _run_timed(p, 4, dt=0.05)
+    assert len(backend.events) == 1
+    p, backend = _entry_pipeline(PASSING, plate_h=16, direction="EXIT")
+    await _run_timed(p, 4, dt=0.05)
+    assert len(backend.events) == 1

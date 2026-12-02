@@ -60,6 +60,28 @@ class Settings(BaseSettings):
     min_plate_height: int = Field(default=20, alias="MIN_PLATE_HEIGHT")
     min_sharpness_score: float = Field(default=25.0, alias="MIN_SHARPNESS_SCORE")
     ocr_interval_ms: int = Field(default=200, alias="OCR_INTERVAL_MS")
+    # Plate perspective rectification before OCR (side-on cars): off | on |
+    # fallback (OCR the flat plate; if that is not a valid plate, the raw crop) |
+    # dual (angled plates: OCR both, accept only what is safe — see plate_read.combine_reads).
+    plate_rectify: str = Field(default="off", alias="PLATE_RECTIFY")
+    # Distance from the plate: focal length of the lane camera in pixels
+    # (scripts/calibrate_distance.py); 0 = unknown, no metres. Plates farther
+    # than MAX_PLATE_DISTANCE_M are not read (cars on the street, far behind).
+    plate_focal_px: float = Field(default=0.0, alias="PLATE_FOCAL_PX")
+    max_plate_distance_m: float = Field(default=0.0, alias="MAX_PLATE_DISTANCE_M")
+    # A read whose region code was dropped ("1L032DB") gets the region from
+    # its own box, cross-checked (app/vision/region_recovery.py). PaddleOCR
+    # recognizer only.
+    plate_region_recovery: bool = Field(default=False, alias="PLATE_REGION_RECOVERY")
+    # Cars passing on the road must not open the barrier (app/parking/approach.py):
+    # entry (default) | both | off. A plate is sent only when it is at least
+    # APPROACH_NEAR_PLATE_PX tall, or the car grew APPROACH_MIN_GROWTH taller
+    # since first seen and is not moving sideways (APPROACH_MAX_LATERAL of its
+    # width in the last second).
+    approach_guard: str = Field(default="entry", alias="APPROACH_GUARD")
+    approach_near_plate_px: float = Field(default=28.0, alias="APPROACH_NEAR_PLATE_PX")
+    approach_min_growth: float = Field(default=0.25, alias="APPROACH_MIN_GROWTH")
+    approach_max_lateral: float = Field(default=0.5, alias="APPROACH_MAX_LATERAL")
 
     # Multi-Frame Consensus & Tracking
     min_consensus_count: int = Field(default=2, alias="MIN_CONSENSUS_COUNT")
@@ -68,7 +90,10 @@ class Settings(BaseSettings):
     tracker_type: str = Field(default="bytetrack", alias="TRACKER_TYPE")  # "bytetrack" or "botsort"
 
     # Event Generation & Deduplication
-    event_cooldown_seconds: int = Field(default=10, alias="EVENT_COOLDOWN_SECONDS")
+    event_cooldown_seconds: int = Field(default=60, alias="EVENT_COOLDOWN_SECONDS")
+    # No plate seen on a lane for this long after a car was there: tell the
+    # backend the car has left (an unpaid QR on the exit monitor goes away).
+    lane_clear_seconds: int = Field(default=10, alias="LANE_CLEAR_SECONDS")
     storage_best_frame: bool = Field(default=True, alias="STORAGE_BEST_FRAME")
     upload_dir: str = Field(default="./snapshots", alias="UPLOAD_DIR")
     capture_retention_days: int = Field(default=7, alias="CAPTURE_RETENTION_DAYS")
