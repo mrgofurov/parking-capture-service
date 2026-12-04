@@ -1,8 +1,9 @@
 import asyncio
+import time
 from typing import Any, Dict, List, Optional
 import cv2
 from app.camera.backend_sync import mask_url
-from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 import numpy as np
 from pydantic import BaseModel
@@ -78,15 +79,32 @@ async def list_videos(request: Request) -> Dict[str, Any]:
     }
 
 
+# A camera that stopped sending keeps its last frame in memory: older than
+# this it must not pass for a live picture.
+STALE_FRAME_SECONDS = 5.0
+
+
 @router.get("/cameras/{camera_id}/snapshot")
-async def get_camera_snapshot(camera_id: str, request: Request) -> Response:
+def get_camera_snapshot(
+    camera_id: str, request: Request, width: Optional[int] = Query(default=None, ge=160, le=1920)
+) -> Response:
+    """Current picture of a lane. `width`: scaled down, lighter JPEG (live view over the device-agent)."""
     manager = getattr(request.app.state, "camera_manager", None)
-    pipeline = manager.get_pipeline(camera_id) if manager else getattr(request.app.state, "pipeline", None)
+    # Not get_pipeline(): it answers with the entry lane for an unknown camera.
+    pipeline = manager.pipelines.get(camera_id) if manager else getattr(request.app.state, "pipeline", None)
+    if pipeline is None:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    frame = pipeline.latest_frame
+    if frame is None or time.time() - pipeline.stream.last_frame_time > STALE_FRAME_SECONDS:
+        raise HTTPException(status_code=503, detail="No fresh frame from the camera")
 
-    if not pipeline or pipeline.latest_frame is None:
-        raise HTTPException(status_code=404, detail="Snapshot not available")
-
-    jpeg_bytes = encode_image_to_jpeg(pipeline.latest_frame, quality=85)
+    quality = 85
+    if width:
+        quality = 60
+        if frame.shape[1] > width:
+            size = (width, round(frame.shape[0] * width / frame.shape[1]))
+            frame = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+    jpeg_bytes = encode_image_to_jpeg(frame, quality=quality)
     return Response(
         content=jpeg_bytes,
         media_type="image/jpeg",
