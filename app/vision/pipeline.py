@@ -27,8 +27,14 @@ from app.vision.distance import distance_m
 from app.vision.plate_detector import LicensePlateDetector
 from app.vision.plate_read import read_plate
 from app.vision.quality import compute_plate_quality
-from app.vision.tracker import VehicleTracker
+from app.vision.tracker import VehicleTracker, compute_iou
 
+
+# How long a car reported to the backend keeps the lane taken for lane-clear;
+# the backend frees an unpaid exit screen after 15 min anyway (unpaidHoldMax).
+REPORTED_CAR_HOLD_S = 15 * 60
+# A detected vehicle overlapping a reported car's last box this much is that car.
+REPORTED_CAR_MIN_IOU = 0.3
 
 class VisionPipeline:
     """
@@ -117,7 +123,8 @@ class VisionPipeline:
 
         # Latest frames & thread-safe detection caches
         self._latest_raw_frame: Optional[np.ndarray] = None
-        # lane-clear: a car's plate was in view, and when it was last seen
+        # lane-clear: a car this lane reported to the backend is still in view,
+        # and when it was last seen
         self._plate_in_view = False
         self._last_plate_at = 0.0
         self._lane_clear_sent = False
@@ -125,6 +132,9 @@ class VisionPipeline:
         self.active_vehicles: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = {}  # track_id -> (bbox, cls, conf)
         self.active_plates: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = {}    # track_id -> (p_bbox, text, conf)
         self.emitted_tracks: set = set()
+        # Cars whose read this lane sent to the backend: plate, last box, when
+        # first sent. Followed by position, not track id (see _reported_car_in_view).
+        self._reported_cars: List[Dict] = []
 
         # Confirmation telemetry
         self.last_confirmed_plate: Optional[str] = None
@@ -293,6 +303,7 @@ class VisionPipeline:
             return
         if now - self._last_plate_at >= wait:
             self._lane_clear_sent = True
+            self._reported_cars = []
             if getattr(self, "dedup", None) is not None:
                 self.dedup.forget_camera(self.camera_id)
             asyncio.create_task(self.backend.lane_clear(self.camera_id))
@@ -311,7 +322,6 @@ class VisionPipeline:
         new_active_vehicles: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = {}
         new_active_plates: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = dict(self.active_plates)
         frame_plates: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = {}  # found in THIS frame
-        plate_seen = False
 
         for trk in tracked_vehicles:
             new_active_vehicles[trk.track_id] = (trk.bounding_box, "Avto", 0.92)
@@ -324,7 +334,6 @@ class VisionPipeline:
             )
 
             if plate_dets:
-                plate_seen = True
                 best_plate = max(plate_dets, key=lambda p: p.confidence)
 
                 # Too far (a car on the street, far behind in the queue): not
@@ -382,6 +391,7 @@ class VisionPipeline:
                                 logger.info(f"[{self.camera_id}] {result.plate_number} yuborilmadi: {why}")
                             continue
                         self.emitted_tracks.add(trk.track_id)
+                        self._note_reported(result.plate_number, trk.bounding_box)
                         event = ParkingEvent(
                             camera_id=self.camera_id,
                             direction=self.camera_direction,
@@ -409,10 +419,47 @@ class VisionPipeline:
 
         self.active_vehicles = new_active_vehicles
         self.active_plates = new_active_plates
-        self._plate_in_view = plate_seen
+        self._plate_in_view = self._reported_car_in_view(tracked_vehicles)
         # The frame these boxes were computed on: the stream draws boxes on THIS
         # frame while vehicles are present, so they never lag behind the car.
         self._ai_snapshot = (frame, dict(new_active_vehicles), frame_plates, time.time())
+
+    def _note_reported(self, plate: str, bbox) -> None:
+        """A read was sent: this car now holds the lane (for lane-clear). The
+        same plate sent again keeps its first time, so the hold cap can't be
+        renewed by a car that keeps being re-read."""
+        for r in self._reported_cars:
+            if r["plate"] == plate:
+                r["bbox"] = bbox
+                return
+        self._reported_cars.append({"plate": plate, "bbox": bbox, "since": time.monotonic()})
+
+    def _reported_car_in_view(self, tracked_vehicles) -> bool:
+        """The lane is taken while a car whose read was sent to the backend is
+        still in view. Any plate in the frame used to count: at the exit the
+        plates of cars parked in view were found ~3 times a second, so the lane
+        never looked clear and an unpaid QR stayed up for the full 15 min after
+        the car had gone (2026-12-07).
+
+        The car is followed by position (IoU with its last box), not by track
+        id: at night the detector drops a car for a frame or the tracker gives
+        it a new id, and the unpaid car at the barrier must not lose its QR for
+        that. A reported car counts for at most REPORTED_CAR_HOLD_S, the
+        backend's own fallback, so a parked car read once can't hold the lane
+        for good."""
+        now = time.monotonic()
+        self._reported_cars = [r for r in self._reported_cars if now - r["since"] < REPORTED_CAR_HOLD_S]
+        seen = False
+        for r in self._reported_cars:
+            best, best_iou = None, 0.0
+            for trk in tracked_vehicles:
+                iou = compute_iou(r["bbox"], trk.bounding_box)
+                if iou > best_iou:
+                    best, best_iou = trk, iou
+            if best is not None and best_iou >= REPORTED_CAR_MIN_IOU:
+                r["bbox"] = best.bounding_box  # follow it as it moves
+                seen = True
+        return seen
 
     def _approach_guard_on(self) -> bool:
         """APPROACH_GUARD for this lane now (the direction can change from the

@@ -132,6 +132,48 @@ def test_lane_clear_is_reported_once_after_the_car_left(monkeypatch):
     assert calls == ["cam-exit"]
 
 
+class _TwoCars:
+    """A car at the gate (track 1) and a parked car in view (track 2)."""
+    def __init__(self):
+        self.gate_car = True
+
+    def detect(self, frame, camera_id=None):
+        dets = [SimpleNamespace(bbox=(400, 10, 600, 120), confidence=0.9, class_name="car")]
+        if self.gate_car:
+            dets.insert(0, SimpleNamespace(bbox=(10, 10, 300, 200), confidence=0.9, class_name="car"))
+        return dets
+
+
+class _TwoTracks:
+    def update(self, detections):
+        return [SimpleNamespace(track_id="1" if d.bbox[0] == 10 else "2", bounding_box=d.bbox) for d in detections]
+
+
+class _PlatesOnBoth:
+    """A plate is found on both cars; the parked car's is small (far away)."""
+    def detect_in_vehicle_crop(self, frame, bbox, camera_id=None):
+        crop = (np.random.rand(40, 160, 3) * 255).astype(np.uint8)
+        if bbox[0] == 10:
+            return [SimpleNamespace(bbox=(50, 120, 210, 160), crop=crop, confidence=0.9)]
+        return [SimpleNamespace(bbox=(450, 60, 470, 64), crop=crop, confidence=0.9)]
+
+
+async def test_parked_cars_plates_do_not_keep_the_lane_taken():
+    p, backend = _pipeline("01A777AA")
+    p.cfg.plate_focal_px, p.cfg.max_plate_distance_m = 1000.0, 15.0
+    vd = _TwoCars()
+    p.vehicle_detector = vd
+    p.plate_detector = _PlatesOnBoth()
+    p.tracker = _TwoTracks()
+    await _run_frames(p, 4)
+    assert [e.plate_number for e in backend.events] == ["01A777AA"]
+    assert p._plate_in_view, "the reported car is at the gate"
+
+    vd.gate_car = False  # it drove off; the parked car's plate is still detected
+    await _run_frames(p, 2)
+    assert not p._plate_in_view, "a parked car's plate must not hold the lane"
+
+
 # ---- entry lane by the road: cars driving past never open the barrier ----
 
 class _MovingVehicle:
@@ -203,3 +245,63 @@ async def test_guard_off_and_exit_lane_unaffected():
     p, backend = _entry_pipeline(PASSING, plate_h=16, direction="EXIT")
     await _run_timed(p, 4, dt=0.05)
     assert len(backend.events) == 1
+
+
+async def test_reported_car_holds_the_lane_at_most_15_min():
+    """A parked car whose plate was read once must not keep the lane taken for good,
+    and being read again does not renew its time."""
+    p, backend = _pipeline("01A777AA")
+    await _run_frames(p, 4)
+    assert backend.events and p._plate_in_view
+    p._reported_cars[0]["since"] -= 16 * 60  # reported 16 min ago, still standing there
+    p._note_reported("01A777AA", (10, 10, 300, 200))  # re-read: keeps its first time
+    await _run_frames(p, 1)
+    assert not p._plate_in_view
+
+
+class _Flaky:
+    """The gate car's detection drops out; its plate can't be found after the read."""
+    def __init__(self):
+        self.car = True
+        self.plate = True
+
+    def detect(self, frame, camera_id=None):
+        return [SimpleNamespace(bbox=(10, 10, 300, 200), confidence=0.9, class_name="car")] if self.car else []
+
+    def detect_in_vehicle_crop(self, frame, bbox, camera_id=None):
+        if not self.plate:
+            return []
+        crop = (np.random.rand(40, 160, 3) * 255).astype(np.uint8)
+        return [SimpleNamespace(bbox=(50, 120, 210, 160), crop=crop, confidence=0.9)]
+
+
+async def test_unpaid_car_keeps_the_lane_through_a_missed_frame_and_glare():
+    """Night at the exit: the detector misses the car for a frame, then its plate
+    is lost in glare. It is still at the barrier: the lane stays taken."""
+    p, backend = _pipeline("01A777AA")
+    f = _Flaky()
+    p.vehicle_detector, p.plate_detector = f, f
+    await _run_frames(p, 4)
+    assert backend.events and p._plate_in_view
+
+    f.car = False
+    await _run_frames(p, 1)          # one frame without the car
+    f.car, f.plate = True, False     # back, plate unreadable
+    await _run_frames(p, 3)
+    assert p._plate_in_view, "the unpaid car is still at the barrier"
+
+
+async def test_unpaid_car_keeps_the_lane_when_its_track_id_changes():
+    p, backend = _pipeline("01A777AA")
+    f = _Flaky()
+    p.plate_detector = f
+    await _run_frames(p, 4)
+    assert backend.events and p._plate_in_view
+
+    f.plate = False
+    class _NewId:
+        def update(self, detections):
+            return [SimpleNamespace(track_id="9", bounding_box=d.bbox) for d in detections]
+    p.tracker = _NewId()
+    await _run_frames(p, 2)
+    assert p._plate_in_view, "same car, new track id"
