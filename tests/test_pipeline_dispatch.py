@@ -305,3 +305,88 @@ async def test_unpaid_car_keeps_the_lane_when_its_track_id_changes():
     p.tracker = _NewId()
     await _run_frames(p, 2)
     assert p._plate_in_view, "same car, new track id"
+
+
+class _SeqOCR:
+    """Reads one text for the first n frames, then another."""
+
+    def __init__(self, first, n, then):
+        self.first, self.n, self.then, self.calls = first, n, then, 0
+
+    def recognize(self, img, camera_id=None):
+        self.calls += 1
+        text = self.first if self.calls <= self.n else self.then
+        return [SimpleNamespace(text=text, confidence=0.95, bounding_box=None)]
+
+    recognize_plate = recognize
+
+
+class _NoSessionBackend(_Backend):
+    """Answers "entry not recorded" for the plates in `unknown`."""
+
+    def __init__(self, unknown):
+        super().__init__()
+        self.unknown = set(unknown)
+
+    async def send_event(self, event):
+        self.events.append(event)
+        return SimpleNamespace(no_session=event.plate_number in self.unknown)
+
+
+def _exit_pipeline(ocr, backend):
+    cfg = Settings(MIN_CONSENSUS_COUNT=2, MIN_FINAL_CONFIDENCE=0.5, STORAGE_BEST_FRAME=False)
+    p = VisionPipeline(config=cfg, camera_stream=_Stream(), backend_client=backend,
+                       vehicle_detector=_VehicleDetector(), plate_detector=_PlateDetector(),
+                       ocr_engine=ocr, camera_id="cam-exit", camera_direction="EXIT")
+    p.tracker = _Tracker()
+    return p
+
+
+async def test_exit_misread_with_no_session_is_read_again():
+    # Far away the car reads 30Z238TB (no session); closer it reads 01Z238TB.
+    backend = _NoSessionBackend({"30Z238TB"})
+    p = _exit_pipeline(_SeqOCR("30Z238TB", 3, "01Z238TB"), backend)
+    await _run_frames(p, 3)
+    assert [e.plate_number for e in backend.events] == ["30Z238TB"]
+    await _run_frames(p, 4)
+    assert [e.plate_number for e in backend.events] == ["30Z238TB", "01Z238TB"]
+
+
+async def test_rejected_read_is_not_sent_again_and_rereads_are_capped():
+    backend = _NoSessionBackend({"30Z238TB"})
+    p = _exit_pipeline(_OCR("30Z238TB"), backend)
+    await _run_frames(p, 10)
+    # The same wrong read never goes out twice for this car.
+    assert [e.plate_number for e in backend.events] == ["30Z238TB"]
+
+    reads = iter(["40A111AA", "40A222AA", "40A333AA", "40A444AA", "40A555AA"])
+    backend2 = _NoSessionBackend({"40A111AA", "40A222AA", "40A333AA", "40A444AA", "40A555AA"})
+
+    class _Changing:
+        def __init__(self):
+            self.text, self.left = next(reads), 2
+
+        def recognize(self, img, camera_id=None):
+            if self.left == 0:
+                self.text, self.left = next(reads, self.text), 2
+            self.left -= 1
+            return [SimpleNamespace(text=self.text, confidence=0.95, bounding_box=None)]
+
+        recognize_plate = recognize
+
+    p2 = _exit_pipeline(_Changing(), backend2)
+    for _ in range(12):
+        await _run_frames(p2, 1)
+    # First read + one more, then the car is left to the operator.
+    assert len(backend2.events) == 2
+
+
+async def test_entry_lane_is_not_read_again():
+    backend = _NoSessionBackend({"30Z238TB"})
+    cfg = Settings(MIN_CONSENSUS_COUNT=2, MIN_FINAL_CONFIDENCE=0.5, STORAGE_BEST_FRAME=False, APPROACH_GUARD="off")
+    p = VisionPipeline(config=cfg, camera_stream=_Stream(), backend_client=backend,
+                       vehicle_detector=_VehicleDetector(), plate_detector=_PlateDetector(),
+                       ocr_engine=_SeqOCR("30Z238TB", 3, "01Z238TB"), camera_id="cam-entry", camera_direction="ENTRY")
+    p.tracker = _Tracker()
+    await _run_frames(p, 8)
+    assert [e.plate_number for e in backend.events] == ["30Z238TB"]

@@ -35,6 +35,13 @@ from app.vision.tracker import VehicleTracker, compute_iou
 REPORTED_CAR_HOLD_S = 15 * 60
 # A detected vehicle overlapping a reported car's last box this much is that car.
 REPORTED_CAR_MIN_IOU = 0.3
+# An exit read the backend found no session for may be a misread: the same
+# car is read again from its next frames (closer, sharper) once. On 2026-12-08
+# cars misread far away got "entry not recorded" and stood at the barrier while
+# nothing was sent again. Only once: if the first read was right (entry really
+# not recorded), every other confirmed text is a misread, and the backend
+# matches near misses to open sessions — more tries, more risk of a wrong car.
+NO_SESSION_REREADS = 1
 
 class VisionPipeline:
     """
@@ -135,6 +142,10 @@ class VisionPipeline:
         # Cars whose read this lane sent to the backend: plate, last box, when
         # first sent. Followed by position, not track id (see _reported_car_in_view).
         self._reported_cars: List[Dict] = []
+        # Tracks to read again (backend: no session), filled on the event loop
+        # and applied in the AI thread: track id -> the rejected plate.
+        self._reread: Dict[str, str] = {}
+        self._rereads_done: Dict[str, int] = {}
 
         # Confirmation telemetry
         self.last_confirmed_plate: Optional[str] = None
@@ -310,6 +321,7 @@ class VisionPipeline:
 
     def _process_ai_sync(self, frame: np.ndarray) -> None:
         """Synchronous AI inference executed inside thread pool."""
+        self._apply_rereads()
         # 1. Vehicle Detection
         detections = self.vehicle_detector.detect(frame, camera_id=self.camera_id)
 
@@ -415,6 +427,9 @@ class VisionPipeline:
             del new_active_plates[tid]
             self.emitted_tracks.discard(tid)
         self.approach.retain(str(t) for t in current_ids)
+        for tid in list(self._rereads_done):  # copy: the event loop adds to it
+            if tid not in current_ids:
+                self._rereads_done.pop(tid, None)
         self._held_logged &= current_ids
 
         self.active_vehicles = new_active_vehicles
@@ -423,6 +438,28 @@ class VisionPipeline:
         # The frame these boxes were computed on: the stream draws boxes on THIS
         # frame while vehicles are present, so they never lag behind the car.
         self._ai_snapshot = (frame, dict(new_active_vehicles), frame_plates, time.time())
+
+    def _apply_rereads(self) -> None:
+        """AI thread: let each track the backend had no session for be
+        confirmed and sent again, without its rejected plate."""
+        while self._reread:
+            track_id, plate = self._reread.popitem()
+            self.emitted_tracks.discard(track_id)
+            self.consensus.reject_and_reset(track_id, plate)
+
+    def _maybe_reread(self, event: ParkingEvent, result) -> None:
+        """Event loop: the backend answered "entry not recorded" for an exit
+        read. A different read of the same car may find its session."""
+        if result is None or not getattr(result, "no_session", False):
+            return
+        if str(self.camera_direction).lower() != "exit" or not event.track_id:
+            return
+        done = self._rereads_done.get(event.track_id, 0)
+        if done >= NO_SESSION_REREADS:
+            return
+        self._rereads_done[event.track_id] = done + 1
+        self._reread[event.track_id] = event.plate_number
+        logger.info(f"[{self.camera_id}] {event.plate_number}: sessiya topilmadi — mashina qayta o'qiladi ({done + 1}/{NO_SESSION_REREADS})")
 
     def _note_reported(self, plate: str, bbox) -> None:
         """A read was sent: this car now holds the lane (for lane-clear). The
@@ -508,4 +545,5 @@ class VisionPipeline:
                 logger.error(f"Failed to save snapshot: {e}")
 
         logger.info(f"==> ANPR EVENT DISPATCHED: {event.plate_number} ({event.direction}) to backend")
-        await self.backend.send_event(event)
+        result = await self.backend.send_event(event)
+        self._maybe_reread(event, result)

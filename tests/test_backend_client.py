@@ -77,3 +77,16 @@ async def test_live_parking_backend_integration():
     assert exit_res is not None
     assert exit_res.success is True
 
+
+
+def test_no_session_answer_is_recognised():
+    from app.backend.client import _is_no_session
+    # handleExit "entry not recorded"
+    assert _is_no_session({"session": None, "requires_payment": True, "barrier_opened": False,
+                           "message": "Avtomobilning (30Z238TB) kirish sessiyasi topilmadi!"})
+    # A car that must pay has its session
+    assert not _is_no_session({"session": {"session_code": "PK-1"}, "requires_payment": True})
+    # Queued behind another car / ignored / agent queued offline (no data)
+    assert not _is_no_session({"session": None, "requires_payment": False, "queued": True})
+    assert not _is_no_session({"session": None, "ignored": True, "requires_payment": True})
+    assert not _is_no_session({})

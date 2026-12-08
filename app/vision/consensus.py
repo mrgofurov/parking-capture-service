@@ -30,6 +30,9 @@ class TrackSession:
     confirmed: bool = False
     confirmed_plate: Optional[str] = None
     confirmed_confidence: float = 0.0
+    # Plates the backend found no session for: never confirmed again on this
+    # track (see reject_and_reset).
+    rejected: set = field(default_factory=set)
 
 
 @dataclass
@@ -81,6 +84,8 @@ class ConsensusAggregator:
         session.last_seen = now
 
         norm: NormalizationResult = normalize_plate(raw_text)
+        if norm.normalized in session.rejected:
+            return
         candidate = PlateCandidate(
             raw_text=raw_text,
             normalized_text=norm.normalized,
@@ -259,6 +264,22 @@ class ConsensusAggregator:
             format_valid=True,
             reason="Yetarli freymlar soni yoki confidence threshold yetarli emas",
         )
+
+    def reject_and_reset(self, track_id: str, plate: str) -> None:
+        """The confirmed plate of this track was wrong (the backend has no
+        session for it): forget the votes and start again, never confirming
+        that plate on this track again."""
+        session = self.sessions.get(track_id)
+        if session is None:
+            return
+        session.rejected.add(normalize_plate(plate).normalized)
+        session.candidates = []
+        session.confirmed = False
+        session.confirmed_plate = None
+        session.confirmed_confidence = 0.0
+        # The new read sends its own frame (it becomes the exit snapshot).
+        session.best_frame = None
+        session.best_frame_score = -1.0
 
     def cleanup_stale_sessions(self) -> int:
         """Remove sessions that have been inactive longer than session_timeout."""

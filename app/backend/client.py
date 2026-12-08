@@ -18,6 +18,23 @@ class BackendResult:
     message: str = ""
     session_code: Optional[str] = None
     raw_data: Optional[Dict[str, Any]] = None
+    # The backend found no open session for this plate ("entry not recorded"):
+    # often this read is wrong, and a later frame of the same car may be right.
+    no_session: bool = False
+
+
+def _is_no_session(inner: Dict[str, Any]) -> bool:
+    """The backend's "entry not recorded" answer: no session, payment asked,
+    not queued or ignored. (An agent that queued the event offline answers
+    with no data at all.)"""
+    return (
+        bool(inner)
+        and not inner.get("session")
+        and bool(inner.get("requires_payment"))
+        and not inner.get("barrier_opened")
+        and not inner.get("queued")
+        and not inner.get("ignored")
+    )
 
 
 class BackendClient:
@@ -142,6 +159,7 @@ class BackendClient:
                             message=inner.get("message") or data.get("message", ""),
                             session_code=session.get("session_code"),
                             raw_data=data,
+                            no_session=_is_no_session(inner),
                         )
 
                         logger.info(
