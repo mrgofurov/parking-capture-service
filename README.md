@@ -175,6 +175,8 @@ docker compose up -d --build
 | `MIN_CONSENSUS_COUNT` | `2` | Konsensus uchun talab qilinadigan minimal freymlar |
 | `MIN_FINAL_CONFIDENCE`| `0.78` | Yakuniy tasdiqlash ishonchlilik chegarasi |
 | `EVENT_COOLDOWN_SECONDS` | `10` | Bir xil raqam uchun takrorlanishdan himoya vaqti |
+| `STUCK_RESEND_SECONDS` | `15` | Chiqish kamerasida shlagbaum ochilgandan keyin avtomobil shu joyda (IoU ≥ 0.7) shuncha turib qolsa, raqam `resend=true` bilan qayta yuboriladi |
+| `STUCK_RESEND_MAX` | `3` | Bitta avtomobil uchun qayta yuborishlarning maksimal soni |
 | `BACKEND_URL` | `http://localhost:8085`| `parking-backend` manzili |
 | `BACKEND_EVENT_PATH` | `/api/v1/parking/camera-events` | Hodisalarni qabul qiluvchi endpoint |
 

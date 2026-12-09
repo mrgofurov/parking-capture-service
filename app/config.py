@@ -101,6 +101,12 @@ class Settings(BaseSettings):
     # No plate seen on a lane for this long after a car was there: tell the
     # backend the car has left (an unpaid QR on the exit monitor goes away).
     lane_clear_seconds: int = Field(default=10, alias="LANE_CLEAR_SECONDS")
+    # Exit: a car the backend let out (barrier opened) that still stands in the
+    # same place this long is sent again (resend) and the barrier is opened
+    # again, at most STUCK_RESEND_MAX times (app/parking/stuck_exit.py). Longer
+    # than the backend's 12 s debounce; 0 turns it off.
+    stuck_resend_seconds: float = Field(default=15.0, alias="STUCK_RESEND_SECONDS")
+    stuck_resend_max: int = Field(default=3, alias="STUCK_RESEND_MAX")
     storage_best_frame: bool = Field(default=True, alias="STORAGE_BEST_FRAME")
     upload_dir: str = Field(default="./snapshots", alias="UPLOAD_DIR")
     capture_retention_days: int = Field(default=7, alias="CAPTURE_RETENTION_DAYS")

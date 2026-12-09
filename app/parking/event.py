@@ -21,6 +21,7 @@ class ParkingEvent(BaseModel):
     sample_count: Optional[int] = Field(default=1, description="Number of consensus frames")
     snapshot_path: Optional[str] = Field(default=None, description="Local path to saved snapshot")
     snapshot_base64: Optional[str] = Field(default=None, description="Base64 encoded best frame")
+    resend: bool = Field(default=False, description="Exit car let out but still standing at the barrier")
 
     def to_backend_payload(self) -> dict:
         """Format payload according to parking-backend requirements."""
@@ -44,5 +45,8 @@ class ParkingEvent(BaseModel):
 
         if self.snapshot_base64:
             payload["snapshot_base64"] = self.snapshot_base64
+
+        if self.resend:
+            payload["resend"] = True
 
         return payload

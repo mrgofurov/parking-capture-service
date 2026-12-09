@@ -23,6 +23,9 @@ class BackendResult:
     no_session: bool = False
     # An entry read opened a new session (not a car already inside).
     new_session: bool = False
+    # The plate of the session the backend handled the read as: differs from
+    # the read when the backend matched a misread to its car.
+    session_plate: Optional[str] = None
 
 
 def _is_no_session(inner: Dict[str, Any]) -> bool:
@@ -170,29 +173,7 @@ class BackendClient:
                 async with httpx.AsyncClient(timeout=self.timeout) as client:
                     resp = await client.post(self.event_url, json=payload, headers=headers)
                     if 200 <= resp.status_code < 300:
-                        BACKEND_REQUESTS.labels(status="success").inc()
-                        data = resp.json()
-                        inner = data.get("data") or {}
-                        session = inner.get("session") or {}
-
-                        result = BackendResult(
-                            success=True,
-                            barrier_opened=inner.get("barrier_opened", False),
-                            requires_payment=inner.get("requires_payment", False),
-                            amount_due=float(inner.get("amount_due", 0.0)),
-                            message=inner.get("message") or data.get("message", ""),
-                            session_code=session.get("session_code"),
-                            raw_data=data,
-                            no_session=_is_no_session(inner),
-                            new_session=bool(inner.get("new_session")),
-                        )
-
-                        logger.info(
-                            f"Backend response for {event.plate_number}: '{result.message}' | "
-                            f"Barrier: {'OPENED' if result.barrier_opened else 'CLOSED'}"
-                            f"{f' | Amount Due: {result.amount_due:.0f} UZS' if result.requires_payment else ''}"
-                        )
-                        return result
+                        return self._result(event, resp)
                     elif resp.status_code >= 500:
                         BACKEND_REQUEST_ERRORS.labels(error_type=f"http_{resp.status_code}").inc()
                         logger.warning(
@@ -219,6 +200,49 @@ class BackendClient:
         logger.warning(f"Queuing event {event.plate_number} for retry due to backend failure ({last_exception})")
         await self.enqueue_event(event)
         return None
+
+    def _result(self, event: ParkingEvent, resp) -> BackendResult:
+        BACKEND_REQUESTS.labels(status="success").inc()
+        data = resp.json()
+        inner = data.get("data") or {}
+        session = inner.get("session") or {}
+
+        result = BackendResult(
+            success=True,
+            barrier_opened=inner.get("barrier_opened", False),
+            requires_payment=inner.get("requires_payment", False),
+            amount_due=float(inner.get("amount_due", 0.0)),
+            message=inner.get("message") or data.get("message", ""),
+            session_code=session.get("session_code"),
+            raw_data=data,
+            no_session=_is_no_session(inner),
+            new_session=bool(inner.get("new_session")),
+            session_plate=session.get("plate_number") or None,
+        )
+
+        logger.info(
+            f"Backend response for {event.plate_number}: '{result.message}' | "
+            f"Barrier: {'OPENED' if result.barrier_opened else 'CLOSED'}"
+            f"{f' | Amount Due: {result.amount_due:.0f} UZS' if result.requires_payment else ''}"
+        )
+        return result
+
+    async def send_once(self, event: ParkingEvent) -> Optional[BackendResult]:
+        """One attempt, never queued: for a resend that is only worth
+        anything right now (the car standing at the barrier). None on failure."""
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(self.event_url, json=event.to_backend_payload(),
+                                         headers=self._get_headers())
+        except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError) as e:
+            BACKEND_REQUEST_ERRORS.labels(error_type=type(e).__name__).inc()
+            logger.warning(f"Resend of {event.plate_number} failed: {e}")
+            return None
+        if not 200 <= resp.status_code < 300:
+            BACKEND_REQUEST_ERRORS.labels(error_type=f"http_{resp.status_code}").inc()
+            logger.warning(f"Resend of {event.plate_number} rejected (status {resp.status_code})")
+            return None
+        return self._result(event, resp)
 
     async def _periodic_flush(self) -> None:
         """Periodically flush pending events."""

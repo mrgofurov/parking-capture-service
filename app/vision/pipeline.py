@@ -13,6 +13,7 @@ from app.parking.event import ParkingEvent
 from app.parking.state import ParkingStateMachine
 from app.parking.approach import ApproachGuard
 from app.parking.lane_geometry import EntryWatcher, parse_points, zone_contains
+from app.parking.stuck_exit import StuckExitWatcher
 from app.parking.zone import ROIZone
 from app.utils.image import encode_image_to_base64, encode_image_to_jpeg, save_snapshot
 from app.utils.logging import logger, log_event
@@ -126,6 +127,13 @@ class VisionPipeline:
         self.confirm_line: List[Tuple[float, float]] = []
         self.entry_watch = EntryWatcher(watch_s=config.entry_watch_seconds,
                                         retreat_min=config.entry_retreat_min)
+        # Exit: cars let out that still stand at the barrier are sent again.
+        self.stuck_exit = StuckExitWatcher(resend_s=getattr(config, "stuck_resend_seconds", 15.0),
+                                           max_resends=getattr(config, "stuck_resend_max", 3))
+        # Filled on the event loop, applied in the AI thread (like _reread):
+        # (read plate, session plate) to follow; session plates to stop.
+        self._stuck_add: List[Tuple[str, str]] = []
+        self._stuck_stop: List[str] = []
         self.dedup = DeduplicationManager(
             cooldown_seconds=config.event_cooldown_seconds,
             redis_url=config.redis_url,
@@ -449,6 +457,7 @@ class VisionPipeline:
         self.approach.retain(str(t) for t in current_ids)
         for plate, code in self.entry_watch.sweep(now_m):
             self._report_abandoned(plate, code)
+        self._follow_stuck([trk.bounding_box for trk in tracked_vehicles], frame_w, frame_h, now_m)
         for tid in list(self._rereads_done):  # copy: the event loop adds to it
             if tid not in current_ids:
                 self._rereads_done.pop(tid, None)
@@ -483,6 +492,58 @@ class VisionPipeline:
             track_id, plate = self._reread.popitem()
             self.emitted_tracks.discard(track_id)
             self.consensus.reject_and_reset(track_id, plate)
+
+    def _is_exit(self) -> bool:
+        return str(self.camera_direction).lower() == "exit"
+
+    def _maybe_follow_open(self, event: ParkingEvent, result) -> None:
+        """Event loop: the exit barrier was opened for this read — follow the
+        car in case it is still standing there afterwards. Any other answer
+        to a resend (a QR to pay, another car's QR up, an error) ends it."""
+        if result is None or not self._is_exit():
+            if event.resend:
+                self._stuck_stop.append(event.plate_number)
+            return
+        plate = result.session_plate or event.plate_number
+        if result.barrier_opened:
+            if not event.resend:
+                self._stuck_add.append((event.plate_number, plate))
+        elif event.resend:
+            self._stuck_stop.append(event.plate_number)
+
+    def _follow_stuck(self, boxes, frame_w: int, frame_h: int, now: float) -> None:
+        """AI thread: apply the event loop's adds / stops, follow the cars and
+        send again the ones still standing at the barrier."""
+        while self._stuck_stop:
+            self.stuck_exit.stop(self._stuck_stop.pop())
+        while self._stuck_add:
+            read, plate = self._stuck_add.pop()
+            box = next((r["bbox"] for r in self._reported_cars if r["plate"] == read), None)
+            if box is not None:
+                self.stuck_exit.add(plate, box, now)
+        zone = self.lane_zone
+        in_lane = (lambda b: zone_contains(zone, b, frame_w, frame_h)) if zone else None
+        for plate in self.stuck_exit.update(boxes, now, in_lane):
+            self._resend_stuck(plate)
+
+    def _resend_stuck(self, plate: str) -> None:
+        """AI thread: send a car that stands at the barrier after its open
+        again (no dedup, one attempt, never queued: late, it would open the
+        barrier for whoever stands there then)."""
+        logger.info(f"[{self.camera_id}] {plate} shlagbaum ochilgandan keyin ham turibdi — qayta yuborilmoqda")
+        loop = getattr(self, "_loop", None)
+        if loop is None or not loop.is_running():
+            return
+        event = ParkingEvent(camera_id=self.camera_id, direction=self.camera_direction,
+                             plate_number=plate, confidence=1.0, resend=True)
+
+        async def send():
+            self.dedup.record_event(event.camera_id, event.direction, plate)
+            result = await self.backend.send_once(event)
+            self._maybe_follow_open(event, result)
+
+        fut = asyncio.run_coroutine_threadsafe(send(), loop)
+        fut.add_done_callback(self._log_dispatch_error)
 
     def _maybe_watch(self, event: ParkingEvent, result) -> None:
         """Event loop: the entry barrier opened for a new session — follow
@@ -613,3 +674,4 @@ class VisionPipeline:
         result = await self.backend.send_event(event)
         self._maybe_reread(event, result)
         self._maybe_watch(event, result)
+        self._maybe_follow_open(event, result)
