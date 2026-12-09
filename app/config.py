@@ -82,6 +82,13 @@ class Settings(BaseSettings):
     approach_near_plate_px: float = Field(default=28.0, alias="APPROACH_NEAR_PLATE_PX")
     approach_min_growth: float = Field(default=0.25, alias="APPROACH_MIN_GROWTH")
     approach_max_lateral: float = Field(default=0.5, alias="APPROACH_MAX_LATERAL")
+    # Entry confirm line drawn in the admin panel (app/parking/lane_geometry.py):
+    # after the barrier opened for a new session the car is followed up to
+    # ENTRY_WATCH_SECONDS; it is reported as "did not enter" only if it drove
+    # back at least ENTRY_RETREAT_MIN (fraction of the frame height) from its
+    # closest point to the line, its box shrank, and its plate was read again.
+    entry_watch_seconds: float = Field(default=90.0, alias="ENTRY_WATCH_SECONDS")
+    entry_retreat_min: float = Field(default=0.10, alias="ENTRY_RETREAT_MIN")
 
     # Multi-Frame Consensus & Tracking
     min_consensus_count: int = Field(default=2, alias="MIN_CONSENSUS_COUNT")

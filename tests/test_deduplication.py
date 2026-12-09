@@ -41,3 +41,14 @@ def test_forget_camera_after_lane_clear():
     dedup.forget_camera("exit-01")
     assert dedup.is_duplicate("exit-01", "exit", "01L032DB") is False   # came back
     assert dedup.is_duplicate("entry-01", "entry", "01L032DB") is True  # other lane untouched
+
+
+def test_forget_one_plate_makes_it_new_again():
+    from app.parking.deduplication import DeduplicationManager
+
+    d = DeduplicationManager(cooldown_seconds=60)
+    d.record_event("cam-entry", "ENTRY", "01A123BC")
+    d.record_event("cam-entry", "ENTRY", "01B999CC")
+    d.forget("cam-entry", "ENTRY", "01A123BC")
+    assert not d.is_duplicate("cam-entry", "ENTRY", "01A123BC")
+    assert d.is_duplicate("cam-entry", "ENTRY", "01B999CC")

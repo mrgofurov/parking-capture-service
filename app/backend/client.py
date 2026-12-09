@@ -21,6 +21,8 @@ class BackendResult:
     # The backend found no open session for this plate ("entry not recorded"):
     # often this read is wrong, and a later frame of the same car may be right.
     no_session: bool = False
+    # An entry read opened a new session (not a car already inside).
+    new_session: bool = False
 
 
 def _is_no_session(inner: Dict[str, Any]) -> bool:
@@ -96,6 +98,28 @@ class BackendClient:
             logger.debug(f"lane-clear for {camera_id} failed: {e}")
             return False
 
+    async def entry_abandoned(self, camera_id: str, session_code: str, plate: str, at: str) -> Optional[bool]:
+        """The car the entry barrier opened for drove back: the backend
+        cancels its new session. True = cancelled, False = kept, None = failed."""
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(
+                    f"{self.base_url}/api/v1/anpr/entry-abandoned",
+                    json={"camera_id": camera_id, "session_code": session_code,
+                          "plate_number": plate, "at": at},
+                    headers=self._get_headers(),
+                )
+            if resp.status_code != 200:
+                logger.warning(f"entry-abandoned {plate}: HTTP {resp.status_code} {resp.text[:200]}")
+                return None
+            body = resp.json()
+            if body.get("queued"):  # the agent is offline: it will deliver it later
+                return None
+            return bool((body.get("data") or {}).get("cancelled"))
+        except Exception as e:
+            logger.warning(f"entry-abandoned {plate} failed: {e}")
+            return None
+
     async def send_heartbeat(self, camera_id: Optional[str] = None) -> bool:
         """Send camera heartbeat to parking-backend."""
         try:
@@ -160,6 +184,7 @@ class BackendClient:
                             session_code=session.get("session_code"),
                             raw_data=data,
                             no_session=_is_no_session(inner),
+                            new_session=bool(inner.get("new_session")),
                         )
 
                         logger.info(

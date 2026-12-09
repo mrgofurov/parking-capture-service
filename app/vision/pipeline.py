@@ -1,5 +1,6 @@
 import asyncio
 import time
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
@@ -11,6 +12,7 @@ from app.parking.deduplication import DeduplicationManager
 from app.parking.event import ParkingEvent
 from app.parking.state import ParkingStateMachine
 from app.parking.approach import ApproachGuard
+from app.parking.lane_geometry import EntryWatcher, parse_points, zone_contains
 from app.parking.zone import ROIZone
 from app.utils.image import encode_image_to_base64, encode_image_to_jpeg, save_snapshot
 from app.utils.logging import logger, log_event
@@ -117,6 +119,13 @@ class VisionPipeline:
             max_lateral=config.approach_max_lateral,
         )
         self._held_logged: set = set()
+        # Drawn in the admin panel, synced from the backend (set_geometry):
+        # plates are sent only from cars in the zone; an entry camera follows
+        # each car it let in against the confirm line.
+        self.lane_zone: List[Tuple[float, float]] = []
+        self.confirm_line: List[Tuple[float, float]] = []
+        self.entry_watch = EntryWatcher(watch_s=config.entry_watch_seconds,
+                                        retreat_min=config.entry_retreat_min)
         self.dedup = DeduplicationManager(
             cooldown_seconds=config.event_cooldown_seconds,
             redis_url=config.redis_url,
@@ -324,6 +333,8 @@ class VisionPipeline:
         self._apply_rereads()
         # 1. Vehicle Detection
         detections = self.vehicle_detector.detect(frame, camera_id=self.camera_id)
+        frame_h, frame_w = frame.shape[:2]
+        now_m = time.monotonic()
 
         # 2. ROI Filtering
         valid_detections = [d for d in detections if self.roi.is_vehicle_in_zone(d.bbox)]
@@ -339,6 +350,7 @@ class VisionPipeline:
             new_active_vehicles[trk.track_id] = (trk.bounding_box, "Avto", 0.92)
             vehicle_obj = self.state_machine.update_vehicle(trk.track_id, trk.bounding_box)
             self.approach.update(str(trk.track_id), trk.bounding_box, time.monotonic())
+            self.entry_watch.update(str(trk.track_id), trk.bounding_box, now_m)
 
             # 4. Detect License Plate inside vehicle crop
             plate_dets = self.plate_detector.detect_in_vehicle_crop(
@@ -377,6 +389,7 @@ class VisionPipeline:
                         frame_plates[trk.track_id] = (plate_box, display_text, best_ocr.confidence)
 
                     if norm.is_valid:
+                        self.entry_watch.add_read(str(trk.track_id), norm.normalized, now_m)
                         try:
                             gray = cv2.cvtColor(best_plate.crop, cv2.COLOR_BGR2GRAY) if best_plate.crop.ndim == 3 else best_plate.crop
                             sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
@@ -394,7 +407,9 @@ class VisionPipeline:
                     result = self.consensus.evaluate(trk.track_id)
                     if result.confirmed and result.plate_number and trk.track_id not in self.emitted_tracks:
                         allowed, why = (True, None)
-                        if self._approach_guard_on():
+                        if self.lane_zone and not zone_contains(self.lane_zone, trk.bounding_box, frame_w, frame_h):
+                            allowed, why = False, "zona tashqarisida"
+                        elif self._approach_guard_on():
                             allowed, why = self.approach.check(
                                 str(trk.track_id), float(best_plate.bbox[3] - best_plate.bbox[1]), time.monotonic())
                         if not allowed:
@@ -404,6 +419,11 @@ class VisionPipeline:
                             continue
                         self.emitted_tracks.add(trk.track_id)
                         self._note_reported(result.plate_number, trk.bounding_box)
+                        line = self.confirm_line  # once: set_geometry may change it meanwhile
+                        if line and str(self.camera_direction).lower() == "entry":
+                            line_px = [(x * frame_w, y * frame_h) for x, y in line]
+                            self.entry_watch.begin(str(trk.track_id), result.plate_number,
+                                                   trk.bounding_box, line_px, frame_w, frame_h, now_m)
                         event = ParkingEvent(
                             camera_id=self.camera_id,
                             direction=self.camera_direction,
@@ -427,6 +447,8 @@ class VisionPipeline:
             del new_active_plates[tid]
             self.emitted_tracks.discard(tid)
         self.approach.retain(str(t) for t in current_ids)
+        for plate, code in self.entry_watch.sweep(now_m):
+            self._report_abandoned(plate, code)
         for tid in list(self._rereads_done):  # copy: the event loop adds to it
             if tid not in current_ids:
                 self._rereads_done.pop(tid, None)
@@ -439,6 +461,21 @@ class VisionPipeline:
         # frame while vehicles are present, so they never lag behind the car.
         self._ai_snapshot = (frame, dict(new_active_vehicles), frame_plates, time.time())
 
+    def set_geometry(self, zone_raw, line_raw) -> None:
+        """Zone / confirm line from the backend's camera list (every sync)."""
+        zone, line = parse_points(zone_raw), parse_points(line_raw)
+        if len(zone) < 3:
+            zone = []
+        if len(line) != 2:
+            line = []
+        if zone != self.lane_zone or line != self.confirm_line:
+            has_line = "bor" if line else "yo'q"
+            logger.info(f"[{self.camera_id}] zona: {len(zone)} nuqta, tasdiqlash chizig'i: {has_line}")
+        self.lane_zone, self.confirm_line = zone, line
+
+    def _confirm_line_on(self) -> bool:
+        return bool(self.confirm_line) and str(self.camera_direction).lower() == "entry"
+
     def _apply_rereads(self) -> None:
         """AI thread: let each track the backend had no session for be
         confirmed and sent again, without its rejected plate."""
@@ -446,6 +483,34 @@ class VisionPipeline:
             track_id, plate = self._reread.popitem()
             self.emitted_tracks.discard(track_id)
             self.consensus.reject_and_reset(track_id, plate)
+
+    def _maybe_watch(self, event: ParkingEvent, result) -> None:
+        """Event loop: the entry barrier opened for a new session — follow
+        the car against the confirm line (an agent that queued the event
+        offline answers without it: not watched)."""
+        if result is None or not event.track_id or not self._confirm_line_on():
+            return
+        if getattr(result, "new_session", False) and result.barrier_opened and result.session_code:
+            self.entry_watch.arm(str(event.track_id), result.session_code)
+
+    def _report_abandoned(self, plate: str, session_code: str) -> None:
+        """AI thread: a car drove back from the entry barrier."""
+        logger.info(f"[{self.camera_id}] {plate} kirmadi — shlagbaumdan qaytib ketdi, sessiya {session_code} bekor qilinadi")
+        loop = getattr(self, "_loop", None)
+        if loop is None or not loop.is_running():
+            return
+        at = datetime.now(timezone.utc).isoformat()
+
+        async def send():
+            ok = await self.backend.entry_abandoned(self.camera_id, session_code, plate, at)
+            if ok:
+                # The car may come straight back: it is a new arrival, not a duplicate.
+                self.dedup.forget(self.camera_id, self.camera_direction, plate)
+            logger.info(f"[{self.camera_id}] {plate}: sessiya {session_code} "
+                        + {True: "bekor qilindi", False: "backend qoldirdi", None: "xabar yuborilmadi"}[ok])
+
+        fut = asyncio.run_coroutine_threadsafe(send(), loop)
+        fut.add_done_callback(self._log_dispatch_error)
 
     def _maybe_reread(self, event: ParkingEvent, result) -> None:
         """Event loop: the backend answered "entry not recorded" for an exit
@@ -547,3 +612,4 @@ class VisionPipeline:
         logger.info(f"==> ANPR EVENT DISPATCHED: {event.plate_number} ({event.direction}) to backend")
         result = await self.backend.send_event(event)
         self._maybe_reread(event, result)
+        self._maybe_watch(event, result)

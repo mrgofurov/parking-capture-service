@@ -78,6 +78,17 @@ class DeduplicationManager:
             except Exception as e:
                 logger.warning(f"Redis cleanup error: {e}")
 
+    def forget(self, camera_id: str, direction: str, plate_number: str) -> None:
+        """One plate on one lane is a new arrival again (its entry was
+        cancelled: the car turned back and may come straight back)."""
+        key = self._make_key(camera_id, direction, plate_number)
+        self.memory_cache.pop(key, None)
+        if self.redis_client:
+            try:
+                self.redis_client.delete(key)
+            except Exception as e:
+                logger.warning(f"Redis delete error: {e}")
+
     def record_event(self, camera_id: str, direction: str, plate_number: str) -> None:
         """
         Record that an event was emitted to trigger the cooldown timer.

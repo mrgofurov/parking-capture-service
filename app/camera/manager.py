@@ -125,6 +125,11 @@ class CameraManager:
         )
         self.pipelines[cam_exit_id].source_url = exit_url
 
+        for code, pipeline in self.pipelines.items():
+            cam = self.backend_cams.get(code)
+            if cam:
+                pipeline.set_geometry(cam.get("lane_zone"), cam.get("confirm_line"))
+
     def _direction(self, camera_id: str, default: str) -> str:
         """Lane direction from the admin panel, else the lane's default."""
         d = str(self.backend_cams.get(camera_id, {}).get("direction") or "").upper()
@@ -167,6 +172,7 @@ class CameraManager:
                     logger.info(f"Camera {code}: direction {pipeline.camera_direction} -> {direction}")
                     pipeline.camera_direction = direction
                     pipeline.state_machine.direction = direction
+                pipeline.set_geometry(cam.get("lane_zone"), cam.get("confirm_line"))
                 if getattr(pipeline, "source_url", "") != cam["rtsp_url"]:
                     self.apply_rtsp(code, cam["rtsp_url"])
 
