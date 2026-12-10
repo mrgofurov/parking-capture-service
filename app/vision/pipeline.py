@@ -12,8 +12,11 @@ from app.parking.deduplication import DeduplicationManager
 from app.parking.event import ParkingEvent
 from app.parking.state import ParkingStateMachine
 from app.parking.approach import ApproachGuard
-from app.parking.lane_geometry import EntryWatcher, parse_points, zone_contains
+from app.parking.lane_geometry import EntryWatcher, _edits, parse_points, zone_contains
 from app.parking.stuck_exit import StuckExitWatcher
+from app.parking.unread import UnreadCar, UnreadTracker
+from app.vision.normalizer import normalize_plate
+from app.vision.preprocessing import plate_ocr_crop
 from app.parking.zone import ROIZone
 from app.utils.image import encode_image_to_base64, encode_image_to_jpeg, save_snapshot
 from app.utils.logging import logger, log_event
@@ -45,6 +48,14 @@ REPORTED_CAR_MIN_IOU = 0.3
 # not recorded), every other confirmed text is a misread, and the backend
 # matches near misses to open sessions — more tries, more risk of a wrong car.
 NO_SESSION_REREADS = 1
+# Camera captures of unread cars (admin debugging page): at most one per
+# camera this often, the frame scaled to this width.
+UNREAD_CAPTURE_MIN_INTERVAL_S = 10.0
+CAPTURE_MAX_WIDTH = 1280
+# An unread car whose OCR texts are this close to a plate sent in the last
+# minute is the same car under a new track id (the tracker re-ids cars at
+# night), not an unread one.
+SENT_PLATE_MEMORY_S = 60.0
 
 class VisionPipeline:
     """
@@ -130,6 +141,10 @@ class VisionPipeline:
         # Exit: cars let out that still stand at the barrier are sent again.
         self.stuck_exit = StuckExitWatcher(resend_s=getattr(config, "stuck_resend_seconds", 15.0),
                                            max_resends=getattr(config, "stuck_resend_max", 3))
+        # Cars seen but never read: one capture each for the admin panel.
+        self.unread = UnreadTracker()
+        self._sent_plates: Dict[str, float] = {}  # plate -> monotonic time sent (event loop writes)
+        self._last_unread_capture = 0.0
         # Filled on the event loop, applied in the AI thread (like _reread):
         # (read plate, session plate) to follow; session plates to stop.
         self._stuck_add: List[Tuple[str, str]] = []
@@ -354,7 +369,9 @@ class VisionPipeline:
         new_active_plates: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = dict(self.active_plates)
         frame_plates: Dict[str, Tuple[Tuple[int, int, int, int], str, float]] = {}  # found in THIS frame
 
+        zone = self.lane_zone
         for trk in tracked_vehicles:
+            self.unread.seen(str(trk.track_id), not zone or zone_contains(zone, trk.bounding_box, frame_w, frame_h), now_m)
             new_active_vehicles[trk.track_id] = (trk.bounding_box, "Avto", 0.92)
             vehicle_obj = self.state_machine.update_vehicle(trk.track_id, trk.bounding_box)
             self.approach.update(str(trk.track_id), trk.bounding_box, time.monotonic())
@@ -395,6 +412,10 @@ class VisionPipeline:
                     if norm.is_valid or len(display_text) >= 5:
                         new_active_plates[trk.track_id] = (plate_box, display_text, best_ocr.confidence)
                         frame_plates[trk.track_id] = (plate_box, display_text, best_ocr.confidence)
+                    if len(display_text) >= 3:
+                        bbox = best_plate.bbox
+                        self.unread.read(str(trk.track_id), display_text, bbox, now_m,
+                                         lambda f=frame, b=bbox: self._capture_images(f, b))
 
                     if norm.is_valid:
                         self.entry_watch.add_read(str(trk.track_id), norm.normalized, now_m)
@@ -421,11 +442,13 @@ class VisionPipeline:
                             allowed, why = self.approach.check(
                                 str(trk.track_id), float(best_plate.bbox[3] - best_plate.bbox[1]), time.monotonic())
                         if not allowed:
+                            self.unread.held(str(trk.track_id), why)
                             if trk.track_id not in self._held_logged:
                                 self._held_logged.add(trk.track_id)
                                 logger.info(f"[{self.camera_id}] {result.plate_number} yuborilmadi: {why}")
                             continue
                         self.emitted_tracks.add(trk.track_id)
+                        self.unread.sent(str(trk.track_id))
                         self._note_reported(result.plate_number, trk.bounding_box)
                         line = self.confirm_line  # once: set_geometry may change it meanwhile
                         if line and str(self.camera_direction).lower() == "entry":
@@ -439,6 +462,7 @@ class VisionPipeline:
                             confidence=result.confidence,
                             track_id=str(trk.track_id),
                             sample_count=result.sample_count,
+                            plate_snapshot_base64=self._plate_b64(frame, best_plate.bbox),
                         )
                         self.last_confirmed_plate = result.plate_number
                         self.last_confirmed_time = time.time()
@@ -458,6 +482,8 @@ class VisionPipeline:
         for plate, code in self.entry_watch.sweep(now_m):
             self._report_abandoned(plate, code)
         self._follow_stuck([trk.bounding_box for trk in tracked_vehicles], frame_w, frame_h, now_m)
+        for car in self.unread.sweep([str(t) for t in current_ids], now_m, bool(self.lane_zone)):
+            self._report_unread(car, now_m)
         for tid in list(self._rereads_done):  # copy: the event loop adds to it
             if tid not in current_ids:
                 self._rereads_done.pop(tid, None)
@@ -492,6 +518,63 @@ class VisionPipeline:
             track_id, plate = self._reread.popitem()
             self.emitted_tracks.discard(track_id)
             self.consensus.reject_and_reset(track_id, plate)
+
+    @staticmethod
+    def _capture_images(frame: np.ndarray, bbox):
+        """(frame scaled to CAPTURE_MAX_WIDTH, plate crop) for a capture."""
+        h, w = frame.shape[:2]
+        small = frame
+        if w > CAPTURE_MAX_WIDTH:
+            small = cv2.resize(frame, (CAPTURE_MAX_WIDTH, int(h * CAPTURE_MAX_WIDTH / w)), interpolation=cv2.INTER_AREA)
+        else:
+            small = frame.copy()
+        return small, plate_ocr_crop(frame, bbox, pad_x=0.15, pad_y=0.30)
+
+    @staticmethod
+    def _plate_b64(frame: np.ndarray, bbox) -> Optional[str]:
+        """The plate crop sent with a read (camera captures page)."""
+        try:
+            return encode_image_to_base64(plate_ocr_crop(frame, bbox, pad_x=0.15, pad_y=0.30), quality=85)
+        except Exception:
+            return None
+
+    def _recently_sent(self, texts, now: float) -> bool:
+        """One of the texts is (close to) a plate sent in the last minute."""
+        recent = [p for p, t in list(self._sent_plates.items()) if now - t < SENT_PLATE_MEMORY_S]
+        for text in texts:
+            n = normalize_plate(text)
+            cand = n.normalized if n.is_valid else text
+            if any(_edits(cand, p) <= 2 for p in recent):
+                return True
+        return False
+
+    def _report_unread(self, car: UnreadCar, now: float) -> None:
+        """AI thread: a car whose plate was never read has left — one
+        capture for the admin's camera captures page."""
+        texts = [t for t, _ in car.reads.most_common()]
+        if self._recently_sent(texts, now) or now - self._last_unread_capture < UNREAD_CAPTURE_MIN_INTERVAL_S:
+            return
+        send = getattr(self.backend, "send_capture", None)
+        loop = getattr(self, "_loop", None)
+        if send is None or loop is None or not loop.is_running():
+            return
+        self._last_unread_capture = now
+        try:
+            payload = {
+                "camera_id": self.camera_id,
+                "at": datetime.now(timezone.utc).isoformat(),
+                "raw_reads": [{"text": t, "count": c} for t, c in car.reads.most_common(10)],
+                "reason": car.reason,
+                "snapshot_base64": encode_image_to_base64(car.image, quality=70),
+                "plate_snapshot_base64": encode_image_to_base64(car.plate_image, quality=85)
+                if car.plate_image is not None and car.plate_image.size else None,
+            }
+        except Exception as e:
+            logger.warning(f"[{self.camera_id}] o'qilmagan mashina kadri tayyorlanmadi: {e}")
+            return
+        logger.info(f"[{self.camera_id}] raqami o'qilmagan mashina kadri yuborilmoqda ({', '.join(texts[:3])})")
+        fut = asyncio.run_coroutine_threadsafe(send(payload), loop)
+        fut.add_done_callback(self._log_dispatch_error)
 
     def _is_exit(self) -> bool:
         return str(self.camera_direction).lower() == "exit"
@@ -656,6 +739,10 @@ class VisionPipeline:
             return
 
         self.dedup.record_event(event.camera_id, event.direction, event.plate_number)
+        self._sent_plates[event.plate_number] = time.monotonic()
+        if len(self._sent_plates) > 200:
+            cut = time.monotonic() - SENT_PLATE_MEMORY_S
+            self._sent_plates = {p: t for p, t in self._sent_plates.items() if t >= cut}
 
         if best_frame is not None and self.cfg.storage_best_frame:
             try:

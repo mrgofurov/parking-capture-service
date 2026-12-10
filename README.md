@@ -82,11 +82,19 @@ Ushbu mikroxizmat IP/RTSP kameralar yoki video fayllar orqali avtoturargohga kir
    - PaddleOCR startup vaqtida bir marta yuklanadi (har freymda qayta yuklanmaydi).
    - O'zbekiston jismoniy (`01A123BC`) va yuridik (`01123ABC`) shaxslar formatini tekshiradi.
    - Pozitsion simvol xatoliklarini to'g'rilaydi: `O` $\leftrightarrow$ `0`, `I` $\leftrightarrow$ `1`, `B` $\leftrightarrow$ `8`, `S` $\leftrightarrow$ `5`, `Z` $\leftrightarrow$ `2`.
+   - Regionsiz raqamlar: diplomatik / texnik xodim / konsullik `D|T|X 000000`, `CMD 0000`, `UN 0000` (prefiks o'qilganicha, raqamlar to'g'rilanadi).
+   - Yashil `M` va sariq `H` raqamlarda (`01M000000`) harfga o'xshash belgilar to'g'rilanadi.
+   - Ikki qatorli raqamlar (mototsikl / tirkama; raqam qutisi eni/balandligi < 2.2) qatorma-qator `<yuqori>/<pastki>` o'qiladi va region + raqam + harflar ko'rinishida yoziladi (`01123AA`).
    - Chet el raqamlarini ham qabul qiladi (Rossiya `A123BC77`, Qozog'iston `123ABC02`, Tojikiston, Turkmaniston va h.k.): ular o'qilganicha olinadi, harf/raqam almashtirilmaydi va tasdiqlash uchun bitta ortiqcha freym kerak. Xato o'qilgan O'zbek raqamiga o'xshagan matn (`B456CD`, `0XL032DB`) chet el raqami sifatida o'tmaydi. `FOREIGN_PLATES=false` faqat O'zbek raqamlariga qaytaradi.
 
 5. **Multi-Frame Consensus & Eng Yaxshi Freym (Best Frame)**:
    - Bitta freymga ishonib xato event chiqarmaydi; kamida `MIN_CONSENSUS_COUNT` ta freymdan tasdiq kutadi.
    - O'qish sifati, aniqlik darajasi va Laplacian aniqligi bo'yicha eng tiniq freymni ajratib oladi va saqlaydi.
+
+6a. **O'qilmagan avtomobillar** (backend'dagi "Kamera kadrlari" sahifasi uchun):
+   - Avtomobil ko'rindi, lekin raqami yuborilmasa, `POST /api/v1/anpr/capture` bilan bir marta xabar beriladi (`camera_id`, `at`, `raw_reads`, `reason`, `snapshot_base64`, `plate_snapshot_base64`).
+   - Shartlar: kamida 2 ta OCR o'qishi; zona chizilgan bo'lsa, zona ichida; so'nggi 60 s ichida yuborilgan raqamga yaqin emas; kamera uchun 10 s da ko'pi bilan 1 ta; faqat device-agent `/health` ulangan va navbat bo'sh deb ko'rsatganda.
+   - Hech qachon navbatga qo'yilmaydi va qayta yuborilmaydi. Backend'da `ANPR_WEBHOOK_TOKEN` kerak (token bo'lmasa 403).
 
 6. **Deduplikatsiya va Backend Chidamliligi**:
    - Avtomobil kamera oldida turib qolsa, takroriy xabarlar yuborilmaydi (`EVENT_COOLDOWN_SECONDS=10`).

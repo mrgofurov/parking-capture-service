@@ -101,6 +101,36 @@ class BackendClient:
             logger.debug(f"lane-clear for {camera_id} failed: {e}")
             return False
 
+    async def link_idle(self) -> bool:
+        """The link to the backend is up with nothing waiting. Behind a
+        device-agent (its /health has "queue"), a debugging capture is sent only
+        when the agent is connected and its offline queue is empty: a backlog
+        of big frames must not hold up plate reads on a thin uplink."""
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                resp = await client.get(f"{self.base_url}/health")
+            body = resp.json() if resp.status_code == 200 else None
+        except Exception:
+            return False
+        if not isinstance(body, dict) or "queue" not in body:
+            return resp.status_code == 200  # the backend itself, no agent
+        backend = body.get("backend") or {}
+        return bool(backend.get("connected")) and not body.get("queue")
+
+    async def send_capture(self, payload: dict) -> bool:
+        """An unread car for the camera captures page: one attempt, never
+        queued (it is only for debugging)."""
+        if not await self.link_idle():
+            return False
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(f"{self.base_url}/api/v1/anpr/capture", json=payload,
+                                         headers=self._get_headers())
+            return resp.status_code == 200 and bool(((resp.json() or {}).get("data") or {}).get("stored"))
+        except Exception as e:
+            logger.warning(f"capture {payload.get('camera_id')} failed: {e}")
+            return False
+
     async def entry_abandoned(self, camera_id: str, session_code: str, plate: str, at: str) -> Optional[bool]:
         """The car the entry barrier opened for drove back: the backend
         cancels its new session. True = cancelled, False = kept, None = failed."""

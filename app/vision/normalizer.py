@@ -18,6 +18,27 @@ REGEX_GENERAL = re.compile(r"^(\d{2})[A-Z0-9]{5,6}$")
 #    digits. Accepted only as read, never produced by character swapping.
 REGEX_SPECIAL = re.compile(r"^(\d{2})([A-Z]{1,2})(\d{4,6})$")
 
+# 5. Plates without a region code (green): diplomatic "D 000000", their
+#    technical staff "T 000000", consular "X 000000"; heads of missions
+#    "CMD 0000"; UN "UN 0000". The prefix must be read as it is, the digits
+#    may be corrected (letter look-alikes), at most MAX_CORRECTIONS of them.
+REGEX_DIPLOMATIC = re.compile(r"^[DTX]\d{6}$")
+REGEX_CMD = re.compile(r"^CMD\d{4}$")
+REGEX_UN = re.compile(r"^UN\d{4}$")
+# Their first two characters are not a region code.
+NO_REGION_TYPES = ("DIPLOMATIC", "CMD", "UN")
+
+# 6. Special plates with a region: green "01 M 000000" (foreign staff of
+#    international organisations), yellow "01 H 000000" (foreigners living
+#    here). Letter fixed, digits corrected like the standard plates.
+SPECIAL_LETTERS = "MH"
+
+# 7. Two-row plates (motorcycles, trailers): the plate reader reads each row
+#    on its own and passes "<top>/<bottom>" (plate_read.read_plate). Top row:
+#    the number and the region code in its box on the right; bottom row: the
+#    series letters. Written as region + number + letters ("01123AA").
+TWO_ROW_SEPARATOR = "/"
+
 # Region codes of Uzbek plates. Used only to choose between the digits an
 # OCR letter can stand for in the region box (a "G" there is a "0" far more
 # often than a "6": "G1H412GC" -> 01H412GC, not 61H412GC).
@@ -126,7 +147,15 @@ def normalize_plate(raw_text: str) -> NormalizationResult:
     Anything else that reads like a plate and cannot be a misread Uzbek plate
     is a FOREIGN plate, kept as read (FOREIGN_PLATES=false turns this off).
     """
+    if raw_text and TWO_ROW_SEPARATOR in raw_text:
+        res = _normalize_two_row(raw_text)
+        if res.is_valid and ALLOWED_REGIONS is not None and res.normalized[:2] not in ALLOWED_REGIONS:
+            return _invalid(raw_text, res.normalized)
+        return res
     cleaned = clean_plate_text(raw_text)
+    fixed = _normalize_fixed(raw_text, cleaned)
+    if fixed is not None:
+        return fixed
     res = _normalize_uz(raw_text, cleaned)
     if res.is_valid:
         if ALLOWED_REGIONS is not None and res.normalized[:2] not in ALLOWED_REGIONS:
@@ -207,6 +236,59 @@ def _normalize_foreign(raw_text: str, cleaned: str) -> Optional[NormalizationRes
         plate_type="FOREIGN",
         score_bonus=0.0,
     )
+
+
+def _digits(text: str) -> Optional[str]:
+    """text with letter look-alikes turned into digits, or None if that is
+    not all digits or needed more than MAX_CORRECTIONS swaps."""
+    out = "".join(force_digit(c) for c in text)
+    if not out.isdigit() or sum(1 for a, b in zip(text, out) if a != b) > MAX_CORRECTIONS:
+        return None
+    return out
+
+
+def _valid(raw_text: str, normalized: str, plate_type: str, bonus: float = 0.10) -> NormalizationResult:
+    return NormalizationResult(original=raw_text, normalized=normalized, is_valid=True,
+                               plate_type=plate_type, score_bonus=bonus)
+
+
+def _invalid(raw_text: str, cleaned: str) -> NormalizationResult:
+    return NormalizationResult(original=raw_text, normalized=cleaned, is_valid=False, plate_type="INVALID")
+
+
+def _normalize_fixed(raw_text: str, cleaned: str) -> Optional[NormalizationResult]:
+    """Plates without a region code (D/T/X 000000, CMD 0000, UN 0000), or
+    None. The prefix is taken only as read: a "0" there is not a "D" (a
+    7-digit read is a fragment of something else)."""
+    for prefix_len, digits_len, plate_type in ((1, 6, "DIPLOMATIC"), (3, 4, "CMD"), (2, 4, "UN")):
+        if len(cleaned) != prefix_len + digits_len:
+            continue
+        prefix, rest = cleaned[:prefix_len], cleaned[prefix_len:]
+        ok = {"DIPLOMATIC": prefix in "DTX" and prefix.isalpha(), "CMD": prefix == "CMD", "UN": prefix == "UN"}[plate_type]
+        if not ok:
+            continue
+        digits = _digits(rest)
+        if digits is not None:
+            return _valid(raw_text, prefix + digits, plate_type, 0.15 if digits == rest else 0.05)
+    return None
+
+
+def _normalize_two_row(raw_text: str) -> NormalizationResult:
+    """A two-row plate read as "<top>/<bottom>": top = number + region code
+    (in its box on the right; on the left also accepted), bottom = letters."""
+    top_raw, _, bottom_raw = raw_text.partition(TWO_ROW_SEPARATOR)
+    top, bottom = clean_plate_text(top_raw), clean_plate_text(bottom_raw)
+    letters = "".join(force_letter(c) for c in bottom)
+    if not (2 <= len(letters) <= 3 and letters.isalpha() and 5 <= len(top) <= 6):
+        return _invalid(raw_text, top + bottom)
+    if sum(1 for a, b in zip(bottom, letters) if a != b) > 1:
+        return _invalid(raw_text, top + bottom)
+    for region_raw, number_raw in ((top[-2:], top[:-2]), (top[:2], top[2:])):
+        region = _region_digits(region_raw[0], region_raw[1])
+        number = _digits(number_raw)
+        if region in KNOWN_REGIONS and number is not None and 3 <= len(number) <= 4:
+            return _valid(raw_text, region + number + letters, "TWO_ROW", 0.05)
+    return _invalid(raw_text, top + bottom)
 
 
 def _normalize_uz(raw_text: str, cleaned: str) -> NormalizationResult:
@@ -302,7 +384,18 @@ def _normalize_uz(raw_text: str, cleaned: str) -> NormalizationResult:
                 score_bonus=0.10,
             )
 
-    # 4. Special plates, exactly as read (green "01M022836" etc.)
+    # 4a. Green M / yellow H plates with letter look-alikes in the digits
+    #     ("01M0Z5845", "O1H012245"): region + M/H + 6 digits. At most one
+    #     swap, and never for a private M/H plate with a trailing artefact
+    #     ("75M592BS3" is 75M592BS + the flag, not 75M592853).
+    if (len(chars) == 9 and chars[2] in SPECIAL_LETTERS and sum(c.isdigit() for c in cleaned[3:]) >= 5
+            and not _fits_shape(cleaned[2:8], "LDDDLL")):
+        region = _region_digits(chars[0], chars[1])
+        digits = _digits(cleaned[3:])
+        if region in KNOWN_REGIONS and digits is not None and _changes(cleaned, region + chars[2] + digits) <= MAX_CORRECTIONS:
+            return _valid(raw_text, region + chars[2] + digits, "SPECIAL", 0.10)
+
+    # 4b. Special plates, exactly as read (green "01M022836" etc.)
     if REGEX_SPECIAL.match(cleaned):
         return NormalizationResult(
             original=raw_text,

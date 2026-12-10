@@ -24,6 +24,15 @@ SKEW_EDGE_RATIO = 1.06
 # "90" / "80" cannot be told apart.
 REGION_MIN_PLATE_PX = 28
 SKEW_SLOPE = 0.06
+# A plate box narrower than this (width / height) is a two-row plate
+# (motorcycle ~1.5, trailer ~1.9); a one-row plate is ~4.7 and stays above
+# 2.2 even seen at a steep angle. The recognizer reads one text line, so a
+# two-row plate squeezed into one line reads as nothing: each row is read on
+# its own.
+TWO_ROW_MAX_ASPECT = 2.2
+# The rows overlap a little in the split: the boundary is not exactly in
+# the middle (the top row's digits are taller).
+TWO_ROW_SPLIT = (0.56, 0.44)
 
 
 def is_skewed(corners) -> bool:
@@ -36,10 +45,11 @@ def is_skewed(corners) -> bool:
 
 
 def _uzbek(norm) -> bool:
-    """A standard Uzbek plate (individual / legal). The looser SPECIAL format
-    (region + letter + 6 digits) is excluded: a misread individual plate whose
-    last letters come out as digits (`01L032DB` -> `01L032087`) fits it."""
-    return norm is not None and norm.is_valid and norm.plate_type in ("INDIVIDUAL", "LEGAL")
+    """A standard Uzbek plate (individual / legal) or one with a fixed prefix
+    (D/T/X, CMD, UN). The looser SPECIAL format (region + letter + 6 digits)
+    is excluded: a misread individual plate whose last letters come out as
+    digits (`01L032DB` -> `01L032087`) fits it."""
+    return norm is not None and norm.is_valid and norm.plate_type in ("INDIVIDUAL", "LEGAL", "DIPLOMATIC", "CMD", "UN")
 
 
 def _valid(norm) -> bool:
@@ -139,11 +149,40 @@ def _read(ocr: OCREngine, img: np.ndarray, camera_id: str, recover: bool):
     return best, norm, False
 
 
+def _row_text(results: List[OCRResult]) -> Optional[OCRResult]:
+    """One row of a two-row plate: its fragments joined left to right."""
+    cands = assemble_plate_candidates(results)
+    return cands[0] if cands else None
+
+
+def read_two_row(crop: np.ndarray, ocr: OCREngine, camera_id: str = "default") -> Tuple[Optional[OCRResult], object]:
+    """Read a two-row plate row by row; the text is "<top>/<bottom>"
+    (normalizer.TWO_ROW_SEPARATOR)."""
+    h = crop.shape[0]
+    top = _row_text(ocr.recognize_plate(crop[: max(1, int(h * TWO_ROW_SPLIT[0]))], camera_id=camera_id))
+    bottom = _row_text(ocr.recognize_plate(crop[int(h * TWO_ROW_SPLIT[1]):], camera_id=camera_id))
+    if top is None or bottom is None:
+        keep = top or bottom
+        return keep, (_rejected(keep.text) if keep else None)
+    text = f"{top.text}/{bottom.text}"
+    return OCRResult(text=text, confidence=min(top.confidence, bottom.confidence)), normalize_plate(text)
+
+
+def is_two_row(bbox) -> bool:
+    x1, y1, x2, y2 = bbox
+    return (y2 - y1) > 0 and (x2 - x1) / float(y2 - y1) < TWO_ROW_MAX_ASPECT
+
+
 def read_plate(frame: np.ndarray, bbox, ocr: OCREngine, mode: str = "off", focal_px: float = 0.0,
                camera_id: str = "default", region_recovery: bool = False) -> PlateRead:
     crop = plate_ocr_crop(frame, bbox)
     x1, y1, x2, y2 = bbox
     height_px = float(y2 - y1)
+    if is_two_row(bbox):
+        best, norm = read_two_row(crop, ocr, camera_id)
+        # A two-row plate is about as tall as it is wide: its distance from
+        # the box height would be wrong by ~half; not used.
+        return PlateRead(best, norm, False, False, height_px, None)
     corners_found = False
     rect = None
     if mode in ("on", "fallback", "dual"):
