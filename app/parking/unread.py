@@ -32,6 +32,15 @@ class UnreadCar:
     last_seen: float = 0.0
 
 
+def plate_like(text: str) -> bool:
+    """An OCR text that can be (part of) a plate: at least 5 characters,
+    2 digits and a letter. On the first evening in production the unread
+    captures were signs and stickers — "SHLAKBOM1", "HOT", "COT", "15050/15951"
+    — about one a minute."""
+    t = "".join(c for c in text if c.isalnum())
+    return len(t) >= 5 and sum(c.isdigit() for c in t) >= 2 and any(c.isalpha() for c in t)
+
+
 class UnreadTracker:
     def __init__(self, min_reads: int = 2, gone_s: float = 2.0, max_texts: int = 10):
         self.min_reads = min_reads
@@ -57,7 +66,9 @@ class UnreadTracker:
         shows the plate larger than any before, so a full-size frame is
         never kept per car."""
         car = self._car(track_id, now)
-        if text and (text in car.reads or len(car.reads) < self.max_texts):
+        if not plate_like(text):
+            return
+        if text in car.reads or len(car.reads) < self.max_texts:
             car.reads[text] += 1
         area = max(0.0, (plate_box[2] - plate_box[0]) * (plate_box[3] - plate_box[1]))
         if area > car.plate_area:

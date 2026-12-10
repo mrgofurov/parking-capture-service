@@ -29,13 +29,20 @@ def test_unread_car_reported_once_when_gone():
     assert u.sweep([], 10.0, zone_drawn=False) == []
 
 
+def test_signs_and_fragments_are_not_plate_reads():
+    u = UnreadTracker(min_reads=2, gone_s=1.0)
+    for i, text in enumerate(["SHLAKBOM1", "HOT", "COT", "15050/15951", "107"]):
+        u.read("1", text, BOX, i * 0.1, _imgs)
+    assert u.sweep([], 5.0, zone_drawn=False) == []
+
+
 def test_not_reported_when_sent_far_or_outside_the_zone():
     u = UnreadTracker(min_reads=2, gone_s=1.0)
     for tid in ("sent", "once", "out"):
         u.seen(tid, tid != "out", 0.0)
-        u.read(tid, "CC20GB", BOX, 0.0, _imgs)
+        u.read(tid, "01A12B", BOX, 0.0, _imgs)
         if tid != "once":
-            u.read(tid, "CC20GB", BOX, 0.1, _imgs)
+            u.read(tid, "01A12B", BOX, 0.1, _imgs)
     u.sent("sent")
     assert u.sweep([], 5.0, zone_drawn=True) == []
 
@@ -48,9 +55,9 @@ def test_keeps_the_frame_with_the_largest_plate():
         calls.append(1)
         return _imgs()
 
-    u.read("1", "A", (0, 0, 10, 5), 0.0, imgs)
-    u.read("1", "A", (0, 0, 5, 5), 0.1, imgs)    # smaller: no new images
-    u.read("1", "A", (0, 0, 20, 8), 0.2, imgs)
+    u.read("1", "01A12B", (0, 0, 10, 5), 0.0, imgs)
+    u.read("1", "01A12B", (0, 0, 5, 5), 0.1, imgs)    # smaller: no new images
+    u.read("1", "01A12B", (0, 0, 20, 8), 0.2, imgs)
     assert len(calls) == 2
 
 
@@ -97,12 +104,12 @@ async def _run(p, n):
 
 
 async def test_pipeline_sends_one_capture_for_an_unread_car():
-    p, backend = _pipeline("C2OG", frames=4)  # not a plate in any format
+    p, backend = _pipeline("C20G1", frames=4)  # plate-like, but not a plate in any format
     await _run(p, 8)
     assert backend.events == []
     assert len(backend.captures) == 1
     c = backend.captures[0]
-    assert c["camera_id"] == "cam-exit" and c["raw_reads"][0]["text"] == "C2OG"
+    assert c["camera_id"] == "cam-exit" and c["raw_reads"][0]["text"] == "C20G1"
     assert c["snapshot_base64"] and c["plate_snapshot_base64"]
 
 
